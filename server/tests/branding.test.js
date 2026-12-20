@@ -165,8 +165,48 @@ test("business branding is scoped, validated, persistent and snapshotted for sin
   const publicBranchCard = await request(`/api/cards/${branchCard.slug}`);
   assert.equal(publicBranchCard.branchName, "Downtown");
   assert.equal(publicBranchCard.normalBrand, null);
-  assert.equal((await request(branchOnlyPrefix, root, "PATCH", { structureMode: "brand-only" })).status, 409,
-    "unassigned branches cannot be silently hidden by changing to Brand-only");
+  assert.equal((await request(`${branchOnlyPrefix}/branches`, root, "POST", { name: "downtown" })).status, 409,
+    "one-level units need unique names because no parent tells them apart");
+  const converted = await request(branchOnlyPrefix, root, "PATCH", { structureMode: "brand-only" });
+  assert.equal(converted.status, 200, converted.message);
+  assert.equal(converted.structureChanged, true);
+  const convertedBusiness = (await request("/api/portal/businesses", root)).businesses
+    .find(item => item.businessId === branchOnly.businessId);
+  assert.equal(convertedBusiness.structureMode, "brand-only");
+  const downtownBrand = convertedBusiness.departments.find(item => item.name === "Downtown");
+  assert.ok(downtownBrand, "an unassigned branch becomes a brand of its own when switching to Brand only");
+  assert.equal(convertedBusiness.branches.find(item => item.branchId === downtown.branch.branchId).departmentId,
+    downtownBrand.departmentId, "the unit keeps its id, so its coupons and staff stay attached");
+  assert.equal((await request(`/api/cards/${branchCard.slug}`)).branchName, "Downtown", "existing cards are unchanged");
+
+  const departmentOnly = await createWorkspace("Department Only", "DEPTONLY88", "department-only");
+  const departmentOnlyPrefix = `/api/portal/businesses/${departmentOnly.businessId}`;
+  assert.equal(departmentOnly.structureMode, "department-only");
+  const parentAttempt = await request(`${departmentOnlyPrefix}/departments/branches`, root, "POST", {
+    departments: [{ name: "Hidden", branches: [{ name: "Child" }] }],
+  });
+  assert.equal(parentAttempt.status, 400);
+  assert.match(parentAttempt.message, /departments only/);
+  const salesUnit = await request(`${departmentOnlyPrefix}/branches`, root, "POST", { name: "Sales" });
+  assert.equal(salesUnit.status, 201, salesUnit.message);
+  assert.equal((await request("/api/cards", root, "POST", { ...draft, businessId: departmentOnly.businessId })).status, 400,
+    "single-level cards must select their department");
+  const salesCard = await request("/api/cards", root, "POST", {
+    ...draft, businessId: departmentOnly.businessId, branchId: salesUnit.branch.branchId,
+  });
+  assert.equal(salesCard.status, 201, salesCard.message);
+  assert.equal((await request(`/api/cards/${salesCard.slug}`)).branchName, "Sales");
+
+  const crowded = await createWorkspace("Crowded Brands", "CROWDED88", "brand-department");
+  const crowdedPrefix = `/api/portal/businesses/${crowded.businessId}`;
+  assert.equal((await request(`${crowdedPrefix}/departments/branches`, root, "POST", {
+    departments: [{ name: "Orbit", branches: [{ name: "Sales" }, { name: "Service" }] }],
+  })).status, 201);
+  const refused = await request(crowdedPrefix, root, "PATCH", { structureMode: "brand-only" });
+  assert.equal(refused.status, 409, "a brand with several units cannot be squeezed into Brand only");
+  assert.match(refused.message, /Orbit/);
+  assert.equal((await request("/api/portal/businesses", root)).businesses
+    .find(item => item.businessId === crowded.businessId).structureMode, "brand-department", "a refused switch changes nothing");
 
   const brandOnly = await createWorkspace("Brand Only", "BRANDONLY88", "brand-only");
   const brandOnlyPrefix = `/api/portal/businesses/${brandOnly.businessId}`;

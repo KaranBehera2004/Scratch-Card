@@ -120,7 +120,7 @@ export function installBulkRoutes(app, context) {
         if (previous.fingerprint !== fingerprint) throw bad("This retry key belongs to different batch details.", 409);
         return res.json({ ...visibleBatch(req, previous), replayed: true });
       }
-      await validateCreate(req, false);
+      await validateCreate(req, false, "bulk");
       const maximum = (await businessLimits(business)).card;
       const result = await saveGeneration({ base, branches, total, maximum, batchKey, fingerprint, recipients });
       // An audit failure must not disguise an already committed batch as a failed generation.

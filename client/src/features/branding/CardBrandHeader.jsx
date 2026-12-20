@@ -20,7 +20,9 @@ function CardBrandItem({ brand, side, imageRevision, onMove }) {
   const [failed, setFailed] = useState(false);
   const drag = useRef(null);
   useEffect(() => setFailed(false), [src, imageRevision]);
-  if (!brand?.name) return <span className={`card-brand-item card-brand-${side} is-empty`} aria-hidden="true" />;
+  // Without an uploaded (or loadable) image the slot stays empty: no
+  // placeholder box and no name, so the card shows only real logos.
+  if (!brand?.name || !src || failed) return <span className={`card-brand-item card-brand-${side} is-empty`} aria-hidden="true" />;
   const dragProps = onMove ? {
     title: "Drag to move",
     onDragStart: (event) => event.preventDefault(),
@@ -45,9 +47,8 @@ function CardBrandItem({ brand, side, imageRevision, onMove }) {
   } : {};
   return <span className={`card-brand-item card-brand-${side}${onMove ? " is-draggable" : ""}`}
     style={{ "--brand-logo-scale": logoScale, "--brand-logo-x": offsetX, "--brand-logo-y": offsetY }} {...dragProps}>
-    <BrandLogo key={`${imageRevision}:${brand.image || "empty"}`} src={src} name={brand.name}
+    <BrandLogo key={`${imageRevision}:${brand.image}`} src={src} name={brand.name}
       onFailure={() => setFailed(true)} onLoad={() => setFailed(false)} />
-    {(!src || failed) && <b title={brand.name}>{brand.name}</b>}
   </span>;
 }
 // Pass onMove(side, { x, y }) to let the left, center and right images be dragged.

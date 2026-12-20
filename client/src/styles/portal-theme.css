@@ -79,10 +79,7 @@
 .p-quick button:hover, .p-row-actions :is(button,a):hover { color: var(--brand-navy); background: #e2f0f8; }
 .p-workspace-banner { color: var(--brand-navy); background: #eaf4fa; }
 .p-workspace-banner button { color: var(--brand-blue); }
-.p-login-story { background: radial-gradient(circle at 90% 85%, #f6a80030, transparent 36%), linear-gradient(145deg, #001c3e, #002b5c 58%, #063f75); }
-.p-login-ticket { background: linear-gradient(135deg, #fff4cf, #ffd36a); color: #002b5c; }
-.p-login-ticket small, .p-login-ticket strong, .p-login-ticket span { color: #002b5c; }
-.p-login-form input:focus, .p-shell input:focus, .p-shell select:focus { border-color: var(--brand-blue); box-shadow: 0 0 0 3px #075a9c20; }
+.p-shell input:focus, .p-shell select:focus { border-color: var(--brand-blue); box-shadow: 0 0 0 3px #075a9c20; }
 .p-shell[data-theme="dark"] { --purple: #f6a800; }
 .p-shell[data-theme="dark"] .p-button.primary { background: #f6a800; color: #002b5c; border-color: #ffc342; }
 .p-shell[data-theme="dark"] .p-button.primary:hover { background: #ffbb2e; }
@@ -136,3 +133,10 @@
 .p-shell[data-theme="dark"] .modal .copied { color: #9be1be !important; }
 .p-shell[data-theme="dark"] .modal .modal-close { background: #252f42; color: #f5f7fb; border-color: #52617c; box-shadow: 0 6px 18px #0005; }
 .p-shell[data-theme="dark"] .modal .modal-close:hover { background: #303c52; border-color: #71809b; }
+.p-shell[data-theme="dark"] :is(.p-structure-option, .p-feature-group, .p-feature-switch) { background: #1b2332; border-color: var(--border); }
+.p-shell[data-theme="dark"] .p-structure-option.is-selected { background: #15283b; border-color: #4b9be0; box-shadow: 0 0 0 3px #4b9be033; }
+.p-shell[data-theme="dark"] .p-feature-switch.is-on { background: #15283b; border-color: #2f5577; }
+.p-shell[data-theme="dark"] .p-feature-summary { background: #15283b; border-color: var(--border); }
+.p-shell[data-theme="dark"] :is(.p-structure-option b, .p-feature-switch b, .p-feature-group h3, .p-editor-wide > legend) { color: var(--ink); }
+.p-shell[data-theme="dark"] .p-switch-track { background: #3a4558; }
+.p-shell[data-theme="dark"] .p-feature-switch.is-on .p-switch-track { background: #4b9be0; }

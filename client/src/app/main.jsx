@@ -12,6 +12,9 @@ import { workspaceTranslator } from "../i18n/workspace-i18n.js";
 import { normalizeWhatsAppNumber, whatsAppCardUrl } from "../../../server/shared/whatsapp.js";
 import { scratchApiUrl, scratchCardUrl, scratchShareUrl } from "../../../server/shared/urls.js";
 import { publicCardProblem } from "../../../server/shared/public-card-errors.js";
+import {
+  DEFAULT_STRUCTURE_MODE, STRUCTURE_MODES, isFlatStructure, isSingleLevel, resolveFeatures, structureOption,
+} from "../../../server/shared/workspace-config.js";
 import { createScratchSurface } from "../features/scratch/scratch-surface.js";
 import CardBrandHeader, { brandImageUrl } from "../features/branding/CardBrandHeader.jsx";
 import { pendingBulk, savedBulkDraft, useBulkGeneration, BranchQuantities, BulkResults } from "../features/bulk/BulkGenerate.jsx";
@@ -52,6 +55,7 @@ const TRANSLATIONS = {
     branch: "Department",
     allBranches: "All departments",
     allBrands: "All brands",
+    allLocations: "All branches",
     language: "Language",
     creatorTagline: "Scratch-card link creator",
     createKicker: "CREATE A CARD",
@@ -159,6 +163,8 @@ const TRANSLATIONS = {
     couponAlreadyExpired: "कूपन की अवधि पहले ही समाप्त हो चुकी है",
     branch: "विभाग",
     allBranches: "सभी विभाग",
+    allBrands: "सभी ब्रांड",
+    allLocations: "सभी शाखाएँ",
     language: "भाषा",
     creatorTagline: "स्क्रैच-कार्ड लिंक निर्माता",
     createKicker: "कार्ड बनाएँ",
@@ -257,6 +263,8 @@ const TRANSLATIONS = {
     couponAlreadyExpired: "కూపన్ గడువు ఇప్పటికే ముగిసింది",
     branch: "విభాగం",
     allBranches: "అన్ని విభాగాలు",
+    allBrands: "అన్ని బ్రాండ్‌లు",
+    allLocations: "అన్ని శాఖలు",
     language: "భాష",
     creatorTagline: "స్క్రాచ్-కార్డ్ లింక్ క్రియేటర్",
     createKicker: "కార్డ్ సృష్టించండి",
@@ -610,6 +618,28 @@ const DEFAULT_CARD = {
   scratchImage: "",
 };
 
+// A card without a unit belongs to the whole business, named after its top level.
+const ALL_UNITS_KEYS = { "branch-department": "allLocations", "branch-only": "allLocations", "department-only": "allBranches" };
+const SCRATCH_DESIGN_FIELDS = ["scratchColor", "scratchShineColor", "scratchTextColor",
+  "scratchTitle", "scratchSubtitle", "scratchPattern", "scratchImage"];
+// A business without an option gets the value the server saves instead: the
+// business's default colours, the standard scratch layer and logo layout.
+function cardWithFeatures(form, features, brand) {
+  const defaults = (keys) => Object.fromEntries(keys.map((key) => [key, DEFAULT_CARD[key]]));
+  const brandColor = (key) => /^#[\da-f]{6}$/i.test(brand?.[key] || "") ? brand[key] : DEFAULT_CARD[key];
+  return {
+    ...form,
+    ...(features.cardLanguages ? {} : { language: "en" }),
+    ...(features.claimLinks ? {} : { claimUrl: "" }),
+    ...(features.campaignNames ? {} : { campaignName: "" }),
+    ...(features.expiryDates ? {} : { expiresAt: "" }),
+    ...(features.cardThemes ? {} : Object.fromEntries(["pageColor", "textColor", "accentColor", "ticketColor", "ticketTextColor"]
+      .map((key) => [key, brandColor(key)]))),
+    ...(features.scratchDesign ? {} : defaults(SCRATCH_DESIGN_FIELDS)),
+    ...(features.logoLayout ? {} : defaults([...CARD_LOGO_SCALE_FIELDS, ...CARD_LOGO_OFFSET_FIELDS])),
+  };
+}
+
 const CARD_THEMES = [
   { name: "Plum", pageColor: "#4b0024", textColor: "#fff8f5", accentColor: "#ff9b72", ticketColor: "#ffd5bd", ticketTextColor: "#4b0024" },
   { name: "Navy", pageColor: "#002b5c", textColor: "#ffffff", accentColor: "#f6a800", ticketColor: "#ffe0b0", ticketTextColor: "#002b5c" },
@@ -848,7 +878,8 @@ function ScratchCard({ card, onReveal = () => {}, preview = false, showCover = f
       <i className="ticket-edge right" />
       <div className={`scratch-card${card.branchName ? " has-branch" : ""}`} ref={cardRef}>
         <div className="offer-content">
-          <div className="offer-branch">{card.brandName || card.normalBrand?.name || (card.branchId ? card.branchName : t("allBrands"))}</div>
+          <div className="offer-branch">{card.brandName || card.normalBrand?.name || (card.branchId ? card.branchName
+            : t(ALL_UNITS_KEYS[card.structureMode] || "allBrands"))}</div>
           <span>{t("reward")}</span>
           <strong>{card.offerTitle}</strong>
           <p>{card.description}</p>
@@ -968,12 +999,20 @@ function Creator({
       ? (() => { const date = new Date(pendingBulk(business.businessId).expiresAt); return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16); })()
       : pendingBulk(business.businessId) ? "" : savedBulkDraft(business.businessId)?.form?.expiresAt || "",
   }));
-  // Creation always opens on Single Card. Saved bulk work remains available
-  // when the user deliberately selects Bulk Generate.
-  const [mode, setMode] = useState("single");
-  const bulk = useBulkGeneration({ form, setForm, business, token, user, onCreated, enabled: mode === "bulk" });
+  // Options a super administrator turned off for this business are hidden, and
+  // the preview and request use the values the server would save instead.
+  const features = resolveFeatures(business);
+  const card = useMemo(() => cardWithFeatures(form, features, business?.brand), [form, business]);
+  // Creation opens on Single Card when the business may create single cards.
+  // Saved bulk work remains available when the user selects Bulk Generate.
+  const [mode, setMode] = useState(features.singleCards || !features.bulkGeneration ? "single" : "bulk");
+  useEffect(() => {
+    if (mode === "single" && !features.singleCards && features.bulkGeneration) setMode("bulk");
+    if (mode === "bulk" && !features.bulkGeneration && features.singleCards) setMode("single");
+  }, [mode, features.singleCards, features.bulkGeneration]);
+  const bulk = useBulkGeneration({ form: card, setForm, business, token, user, onCreated, enabled: mode === "bulk" });
   const isBulk = mode === "bulk";
-  const cardT = useMemo(() => cardTranslator(form.language), [form.language]);
+  const cardT = useMemo(() => cardTranslator(card.language), [card.language]);
   const [result, setResult] = useState(null),
     [status, setStatus] = useState("idle"),
     [message, setMessage] = useState(""),
@@ -993,7 +1032,9 @@ function Creator({
     }
     setScratchImageStatus({ state: "saving", message: "" });
     try {
-      const { image } = await portalApi("/api/scratch-images", token, "POST", { image: await imageDataUrl(file) });
+      const { image } = await portalApi("/api/scratch-images", token, "POST", {
+        businessId: business.businessId, image: await imageDataUrl(file),
+      });
       setForm((value) => ({ ...value, scratchImage: image }));
       setPreviewSide("cover");
       setScratchImageStatus({ state: "idle", message: "" });
@@ -1025,18 +1066,16 @@ function Creator({
     if (shareImagePreview) URL.revokeObjectURL(shareImagePreview);
   }, [shareImagePreview]);
   const saving = isBulk ? bulk.status === "saving" : status === "saving";
-  const branchName = (business?.branches || []).find(
-    (branch) => branch.branchId === (isBulk ? bulk.previewId : form.branchId),
-  )?.name || cardT("allBranches");
+  // The dashboard receives the business's effective structure from the server.
+  const structureMode = STRUCTURE_MODES.includes(business?.structureMode) ? business.structureMode : DEFAULT_STRUCTURE_MODE;
+  const onlyStructure = isSingleLevel(structureMode);
   const previewBranch = business?.branches?.find(item => item.branchId === (isBulk ? bulk.previewId : form.branchId));
-  const normalBrand = business?.departments?.find(item => item.departmentId === previewBranch?.departmentId && item.status === "active");
+  // One-level Branch only and Department only cards carry no parent logo.
+  const normalBrand = isFlatStructure(structureMode) ? null
+    : business?.departments?.find(item => item.departmentId === previewBranch?.departmentId && item.status === "active");
   const fixedBrand = business?.brandSettings?.fixed;
   const centerBrand = business?.brandSettings?.center?.name ? business.brandSettings.center : null;
-  const cardImagesEnabled = business?.cardImagesEnabled !== false;
-  const structureMode = business?.structureMode === "branch" ? "branch-department"
-    : business?.structureMode === "brand" || !business?.structureMode ? "brand-department" : business.structureMode;
-  const onlyStructure = structureMode.endsWith("-only");
-  const brandStructure = structureMode.startsWith("brand");
+  const cardImagesEnabled = features.cardImages;
   const update = (event) => {
     if (event.target.name !== "senderName") {
       if (CARD_THEME_FIELDS.includes(event.target.name))
@@ -1111,19 +1150,20 @@ function Creator({
     setStatus("saving");
     setMessage("");
     try {
-      const encodedShareImage = shareImage ? await imageDataUrl(shareImage) : "";
+      const encodedShareImage = shareImage && features.whatsappPreviewImage ? await imageDataUrl(shareImage) : "";
       const data = await portalApi("/api/cards", token, "POST", {
-        ...(({ displayBrandId: _displayBrandId, ...automaticBrandForm }) => automaticBrandForm)(form),
+        ...(({ displayBrandId: _displayBrandId, ...automaticBrandForm }) => automaticBrandForm)(card),
+        ...(features.customCouponCodes ? {} : { couponCode: "" }),
         customerPhone,
         shareImage: encodedShareImage,
-        expiresAt: form.expiresAt
-          ? new Date(form.expiresAt).toISOString()
+        expiresAt: card.expiresAt
+          ? new Date(card.expiresAt).toISOString()
           : null,
         businessId: user.businessId,
       });
       const cardUrl = scratchShareUrl(data.slug);
       const whatsappUrl = whatsAppCardUrl(customerPhone, cardUrl);
-      const hasShareImage = Boolean(shareImage);
+      const hasShareImage = Boolean(encodedShareImage);
       setResult({ ...data, whatsappUrl, shareUrl: cardUrl, hasShareImage });
       await prepareWhatsAppPreview(cardUrl, hasShareImage);
       if (directSend) {
@@ -1171,10 +1211,13 @@ function Creator({
   };
   return (
     <main className="creator-page">
-      <div className="bulk-mode-switch" role="group" aria-label="Card creation mode">
+      {features.singleCards && features.bulkGeneration && <div className="bulk-mode-switch" role="group" aria-label="Card creation mode">
         <button type="button" className={`p-button ${!isBulk ? "primary" : ""}`} aria-pressed={!isBulk} disabled={saving || bulk.pending} onClick={() => setMode("single")}>{ui("Single Card")}</button>
         <button type="button" className={`p-button ${isBulk ? "primary" : ""}`} aria-pressed={isBulk} disabled={saving} onClick={() => setMode("bulk")}>{ui("Bulk Generate")}</button>
-      </div>
+      </div>}
+      {!features.singleCards && !features.bulkGeneration && <p className="p-alert" role="status">
+        {ui("Scratch-card creation is turned off for this business. Contact your administrator.")}
+      </p>}
       {isBulk && bulk.pending && <p className="p-alert" role="status">A batch request is awaiting confirmation. Retry the stored request to recover its saved coupons. Fields are locked to prevent duplicate batches.</p>}
       {isBulk && bulk.result && !bulk.pending && !bulk.restoring && <div className="p-alert bulk-state-notice" role="status">
         <span>{ui("Keep this draft open: add another branch or increase a quantity to generate only the remaining coupons. Existing coupons are not generated again.")}</span>
@@ -1187,24 +1230,30 @@ function Creator({
           <form onSubmit={isBulk ? bulk.submit : createCard}>
             <fieldset className="creator-form-fields" disabled={saving || (isBulk && (bulk.restoring || bulk.pending))}>
             <div className="fields">
-              <label>
-                <span>{ui("Card language")}</span>
-                <select name="language" value={form.language}
-                  onChange={(event) => setForm((current) => changeCardLanguage(current, event.target.value))}>
-                  <option value="en">English</option>
-                  <option value="hi">हिन्दी (Hindi)</option>
-                  <option value="te">తెలుగు (Telugu)</option>
-                </select>
-              </label>
-              <span className="p-builder-note">
-                {ui("Changes only the card, not the dashboard. Default text is translated; enter custom messages in your chosen language.")}
-              </span>
+              {features.cardLanguages && <>
+                <label>
+                  <span>{ui("Card language")}</span>
+                  <select name="language" value={form.language}
+                    onChange={(event) => setForm((current) => changeCardLanguage(current, event.target.value))}>
+                    <option value="en">English</option>
+                    <option value="hi">हिन्दी (Hindi)</option>
+                    <option value="te">తెలుగు (Telugu)</option>
+                  </select>
+                </label>
+                <span className="p-builder-note">
+                  {ui("Changes only the card, not the dashboard. Default text is translated; enter custom messages in your chosen language.")}
+                </span>
+              </>}
               {!isBulk && <label>
-                <span>Brand &amp; Department</span>
+                {/* Named after the business's own levels, e.g. "Brand & Department" or "Branch". */}
+                <span>{onlyStructure ? structureOption(structureMode).unit : structureOption(structureMode).label}</span>
                 <select name="branchId" value={form.branchId} required={onlyStructure} onChange={update}>
                   <option value="">{onlyStructure ? ui("Select branch") : ui("All branches")}</option>
                   {(() => {
                     const active = (business?.branches || []).filter((branch) => branch.status === "active");
+                    // One level of units is listed without any grouping.
+                    if (onlyStructure) return active.map((branch) =>
+                      <option key={branch.branchId} value={branch.branchId}>{branch.name}</option>);
                     const groups = (business?.departments || []).map((department) => ({
                       ...department, branches: active.filter((branch) => branch.departmentId === department.departmentId),
                     })).filter((department) => department.branches.length);
@@ -1252,7 +1301,7 @@ function Creator({
                   required
                 />
               </label>
-              {!isBulk && <label>
+              {!isBulk && features.customCouponCodes && <label>
                 <span>
                   {t("couponCode")} <em>{t("uniqueAuto")}</em>
                 </span>
@@ -1276,7 +1325,7 @@ function Creator({
                   </button>
                 </div>
               </label>}
-              <label>
+              {features.claimLinks && <label>
                 <span>
                   {t("claimLink")} <em>{t("optional")}</em>
                 </span>
@@ -1287,8 +1336,8 @@ function Creator({
                   type="url"
                   placeholder="https://yourwebsite.com"
                 />
-              </label>
-              <label>
+              </label>}
+              {features.campaignNames && <label>
                 {ui("Campaign name")}
                 <input
                   name="campaignName"
@@ -1297,8 +1346,8 @@ function Creator({
                   maxLength="80"
                   placeholder={ui("e.g. Diwali rewards")}
                 />
-              </label>
-              <label>
+              </label>}
+              {features.expiryDates && <label>
                 {ui("Expiry date (optional)")}
                 <input
                   name="expiresAt"
@@ -1306,7 +1355,7 @@ function Creator({
                   value={form.expiresAt}
                   onChange={update}
                 />
-              </label>
+              </label>}
               <label>
                 <span>{ui("WhatsApp number")}{isBulk ? " (optional, shared across this batch)" : ""}</span>
                 <input
@@ -1324,7 +1373,7 @@ function Creator({
                 />
                 <small id="customer-phone-note">{ui("Enter a 10-digit Indian mobile number or include the country code (e.g. +91). Never shown on the shared card.")}</small>
               </label>
-              {!isBulk && <div className="share-image-field">
+              {!isBulk && features.whatsappPreviewImage && <div className="share-image-field">
                 <label htmlFor="share-image">WhatsApp image <em>{t("optional")}</em></label>
                 <input ref={shareImageInputRef} id="share-image" name="shareImage" type="file"
                   accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
@@ -1344,8 +1393,9 @@ function Creator({
               </span>
             </div>
             {isBulk && <BranchQuantities bulk={bulk} business={business} onManageBranches={onManageBranches} />}
-            <fieldset className="theme-panel">
+            {(features.cardThemes || (cardImagesEnabled && features.logoLayout)) && <fieldset className="theme-panel">
               <legend>{t("cardTheme")}</legend>
+              {features.cardThemes && <>
               <div className="theme-presets" aria-label="Card theme presets">
                 {CARD_THEMES.map(theme => {
                   const selected = ["pageColor", "textColor", "accentColor", "ticketColor", "ticketTextColor"].every(key => form[key].toLowerCase() === theme[key].toLowerCase());
@@ -1378,7 +1428,8 @@ function Creator({
                   </label>
                 ))}
               </div>
-              {cardImagesEnabled && <div className="logo-size-controls">
+              </>}
+              {cardImagesEnabled && features.logoLayout && <div className="logo-size-controls">
                 <label>
                   <span>{ui("Selected brand logo size")}</span>
                   <div className="logo-size-control-row">
@@ -1427,8 +1478,8 @@ function Creator({
                     disabled={CARD_LOGO_OFFSET_FIELDS.every((key) => !form[key])}>{ui("Reset image positions")}</button>
                 </div>
               </div>}
-            </fieldset>
-            <fieldset className="theme-panel scratch-design-panel">
+            </fieldset>}
+            {features.scratchDesign && <fieldset className="theme-panel scratch-design-panel">
               <legend>{ui("Scratch card design")}</legend>
               <div className="scratch-design-fields">
                 <label>
@@ -1487,18 +1538,18 @@ function Creator({
                 {scratchImageStatus.state === "error" && <p className="error" role="alert">{ui(scratchImageStatus.message)}</p>}
               </div>
               <button type="button" className="p-button small" onClick={resetScratchDesign}>{ui("Reset scratch design")}</button>
-            </fieldset>
+            </fieldset>}
             </fieldset>
             <div className="creator-actions">
               <button type="submit" className="primary" value="create-link" disabled={saving || (isBulk && (bulk.restoring || (!bulk.pending && !bulk.total)))}>
                 {saving ? t("creating") : isBulk ? bulk.pending ? ui("Retry saved batch") : !bulk.total && bulk.result ? ui("All requested coupons generated") : ui("Generate {count} Coupons", { count: bulk.total }) : t("createLink")}
               </button>
-              {!isBulk &&
+              {!isBulk && features.whatsappDirectSend &&
               <button type="submit" className="direct-send wa" value="direct-send" disabled={status === "saving"}>
                 <WhatsAppIcon /> {ui("Direct send")}
               </button>}
             </div>
-            {!isBulk && <p className="p-builder-note">{shareImage
+            {!isBulk && features.whatsappDirectSend && <p className="p-builder-note">{shareImage && features.whatsappPreviewImage
               ? "Direct send uploads the image, then opens the entered customer's chat in WhatsApp Web with the message and preview-enabled scratch-card link. Review the preview, then click Send."
               : "Direct send creates the card and opens the entered customer's chat in WhatsApp Web. Review the message and click Send."}</p>}
             {isBulk && bulk.message && <p className={bulk.status === "error" ? "error" : "p-alert"} role={bulk.status === "error" ? "alert" : "status"}>{bulk.message}</p>}
@@ -1520,32 +1571,34 @@ function Creator({
             <button type="button" className={previewSide === "reward" ? "is-selected" : ""} aria-pressed={previewSide === "reward"}
               onClick={() => setPreviewSide("reward")}>{ui("Reward")}</button>
           </div>
+          {/* The preview shows what the server will save, including turned-off options. */}
           <div
             className="phone"
-            lang={form.language}
+            lang={card.language}
             style={{
-              "--page-color": form.pageColor,
-              "--text-color": form.textColor,
-              "--accent": form.accentColor,
-              "--ticket-color": form.ticketColor,
-              "--ticket-ink": form.ticketTextColor,
+              "--page-color": card.pageColor,
+              "--text-color": card.textColor,
+              "--accent": card.accentColor,
+              "--ticket-color": card.ticketColor,
+              "--ticket-ink": card.ticketTextColor,
             }}
           >
-            <div className="phone-brand"><CardBrandHeader onMove={moveHeaderImage}
-              centerBrand={centerBrand ? { ...centerBrand, image: cardImagesEnabled ? centerBrand.image : "", logoScale: form.centerLogoScale,
-                offsetX: form.centerLogoX, offsetY: form.centerLogoY } : null}
-              normalBrand={normalBrand ? { ...normalBrand, image: cardImagesEnabled ? normalBrand.image : "", logoScale: form.normalLogoScale,
-                offsetX: form.normalLogoX, offsetY: form.normalLogoY } : null}
-              fixedBrand={fixedBrand ? { ...fixedBrand, image: cardImagesEnabled ? fixedBrand.image : "", logoScale: form.fixedLogoScale,
-                offsetX: form.fixedLogoX, offsetY: form.fixedLogoY } : null} /></div>
+            <div className="phone-brand"><CardBrandHeader onMove={features.logoLayout ? moveHeaderImage : undefined}
+              centerBrand={centerBrand ? { ...centerBrand, image: cardImagesEnabled ? centerBrand.image : "", logoScale: card.centerLogoScale,
+                offsetX: card.centerLogoX, offsetY: card.centerLogoY } : null}
+              normalBrand={normalBrand ? { ...normalBrand, image: cardImagesEnabled ? normalBrand.image : "", logoScale: card.normalLogoScale,
+                offsetX: card.normalLogoX, offsetY: card.normalLogoY } : null}
+              fixedBrand={fixedBrand ? { ...fixedBrand, image: cardImagesEnabled ? fixedBrand.image : "", logoScale: card.fixedLogoScale,
+                offsetX: card.fixedLogoX, offsetY: card.fixedLogoY } : null} /></div>
             <div className="mini">
               <GiftIcon /> {cardT("surprise")}
             </div>
-            <h2>{form.headline || cardT("previewHeadline")}</h2>
-            <ScratchCard card={{ ...form, normalBrand, brandName: brandStructure
-              ? normalBrand?.name || (previewBranch?.name || cardT("allBrands"))
-              : branchName,
-            branchId: isBulk ? bulk.previewId : form.branchId, couponCode: isBulk ? "AUTO-GENERATED" : form.couponCode, branchName }} preview showCover={previewSide === "cover"} t={cardT} />
+            <h2>{card.headline || cardT("previewHeadline")}</h2>
+            {/* Same reward heading as the shared card: the parent level, else the unit. */}
+            <ScratchCard card={{ ...card, normalBrand, structureMode,
+              branchId: isBulk ? bulk.previewId : form.branchId, branchName: previewBranch?.name || "All branches",
+              couponCode: isBulk || !features.customCouponCodes ? "AUTO-GENERATED" : form.couponCode }}
+              preview showCover={previewSide === "cover"} t={cardT} />
             <small>{cardT("scratchLayer")}</small>
           </div>
         </aside>
@@ -1806,9 +1859,13 @@ function PublicCard({ slug, language: dashboardLanguage }) {
     setCouponCopied(true);
     window.setTimeout(() => setCouponCopied(false), 2500);
   };
+  // What the business's super administrator allows on its customer page.
+  const experience = { giftIntro: true, arrivalConfetti: true, revealCelebration: true,
+    couponQr: true, couponCopy: true, customerSharing: true, ...card.experience };
+  const rewardVisible = revealed && !card.expired && !card.redeemed;
   return (
     <main
-      className={`recipient${revealed && !card.expired && !card.redeemed ? " is-revealed" : ""}${celebrating ? " is-celebrating" : ""}`}
+      className={`recipient${rewardVisible ? " is-revealed" : ""}${celebrating && experience.revealCelebration ? " is-celebrating" : ""}`}
       lang={language}
       style={{
         "--accent": card.accentColor || DEFAULT_CARD.accentColor,
@@ -1818,9 +1875,9 @@ function PublicCard({ slug, language: dashboardLanguage }) {
         "--ticket-ink": card.ticketTextColor || DEFAULT_CARD.ticketTextColor,
       }}
     >
-      {!introDone && !card.used && !card.expired && !card.redeemed && <GiftIntro onDone={finishIntro} />}
-      {(introDone || card.used) && !card.expired && !card.redeemed && <Celebration />}
-      {celebrating && <RevealBurst label={t("unlocked")} />}
+      {experience.giftIntro && !introDone && !card.used && !card.expired && !card.redeemed && <GiftIntro onDone={finishIntro} />}
+      {experience.arrivalConfetti && (introDone || card.used || !experience.giftIntro) && !card.expired && !card.redeemed && <Celebration />}
+      {experience.revealCelebration && celebrating && <RevealBurst label={t("unlocked")} />}
       <RecipientTopbar
         normalBrand={card.normalBrand}
         fixedBrand={card.fixedBrand}
@@ -1847,8 +1904,8 @@ function PublicCard({ slug, language: dashboardLanguage }) {
           </>
         )}
         <ScratchCard card={card} onReveal={claimCoupon} t={t}
-          onCopyCoupon={revealed && !card.expired && !card.redeemed ? copyCouponCode : undefined}
-          onShowQr={revealed && !card.expired && !card.redeemed ? () => setQrOpen(true) : undefined} />
+          onCopyCoupon={rewardVisible && experience.couponCopy ? copyCouponCode : undefined}
+          onShowQr={rewardVisible && experience.couponQr ? () => setQrOpen(true) : undefined} />
         {couponCopied && <p className="coupon-copy-notice" role="status">{t("codeCopied")}</p>}
         {state === "claiming" && (
           <p className="claim-status">{t("securing")}</p>
@@ -1864,11 +1921,11 @@ function PublicCard({ slug, language: dashboardLanguage }) {
               {t("claimOn")} {claimHost}
             </button>
           )}
-          <button className="share" onClick={share} disabled={!revealed}>
+          {experience.customerSharing && <button className="share" onClick={share} disabled={!revealed}>
             <WhatsAppIcon />{" "}
             {revealed ? t("shareWhatsApp") : t("revealToShare")}
-          </button>
-          {revealed && (
+          </button>}
+          {revealed && experience.customerSharing && (
             <div className="public-share-link">
               <span title={location.href}>{location.href}</span>
               <button onClick={copyShareLink}>

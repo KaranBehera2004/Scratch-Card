@@ -16,7 +16,7 @@ const login = async (page, email, password) => {
   await page.goto("/");
   await page.getByLabel("Login ID", { exact: true }).fill(email);
   await page.getByLabel("Password", { exact: true }).fill(password);
-  await page.getByRole("button", { name: "Sign in to dashboard" }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await expect(page.locator(".p-welcome-row")).toBeVisible();
 };
 const nav = (page, name) =>
@@ -922,7 +922,7 @@ test("compact typography stays readable and sidebar navigation remains accessibl
   await page.screenshot({ path: info.outputPath("compact-mobile-login.png"), fullPage: true });
 });
 
-test("business dashboards keep the same structure and image navigation across saved modes", async ({ page }) => {
+test("business dashboards name their structure page after the saved structure", async ({ page }) => {
   const root = await page.request.post("/api/auth/login", { data: {
     loginId: "platform@example.test", password: "Platform-Test-Password",
   } });
@@ -943,8 +943,14 @@ test("business dashboards keep the same structure and image navigation across sa
   } });
   expect(changed.status()).toBe(200);
   await page.reload();
-  await expect(sidebar.getByRole("button", { name: "Branches & Departments", exact: true })).toBeVisible();
+  await expect(sidebar.getByRole("button", { name: "Brands & Departments", exact: true })).toBeVisible();
   await expect(sidebar.getByRole("button", { name: "Card image settings", exact: true })).toBeVisible();
+  const departmentOnly = await page.request.patch(`/api/portal/businesses/${business.businessId}`, { headers, data: {
+    structureMode: "department-only",
+  } });
+  expect(departmentOnly.status()).toBe(200);
+  await page.reload();
+  await expect(sidebar.getByRole("button", { name: "Departments", exact: true })).toBeVisible();
   const reverted = await page.request.patch(`/api/portal/businesses/${business.businessId}`, { headers, data: {
     structureMode: "branch-department", cardImagesEnabled: false,
   } });
