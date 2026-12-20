@@ -1,12 +1,18 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import "../../styles/portal.css";
 import "../../styles/portal-theme.css";
+import "../../styles/login.css";
 import { WorkspaceLocale, useWorkspaceText, workspaceTranslator } from "../../i18n/workspace-i18n.js";
 import { summarizeCampaigns } from "./campaigns.js";
 import { scratchApiUrl, scratchCardUrl } from "../../../../server/shared/urls.js";
 import { COUPON_STATUSES, summarizeCouponStatuses } from "../../../../server/shared/coupon-status.js";
 import { EMPTY_COUPON_FILTERS, couponBranchKey, couponDepartmentKey, couponCampaignKey, couponStaffKey, couponDateBounds, filterCouponCards } from "./coupon-filters.js";
+import {
+  BUSINESS_FEATURES, DEFAULT_STRUCTURE_MODE, FEATURE_GROUPS, STRUCTURE_MODES, STRUCTURE_OPTIONS,
+  isFlatStructure, isSingleLevel, resolveFeatures, structureOption,
+} from "../../../../server/shared/workspace-config.js";
 import BrandSettings from "../branding/BrandSettings.jsx";
+import { startLoginNetwork } from "./login-network.js";
 import CardBrandHeader from "../branding/CardBrandHeader.jsx";
 
 function JustConnectLogo({ theme = "light", className = "" }) {
@@ -27,6 +33,17 @@ function apiUrl(url) {
     : scratchApiUrl(url);
 }
 
+// Connection problems read plainly for everyone and end with a code a
+// developer can search for. Local development builds also explain the fix.
+const CONNECTION_ERRORS = {
+  unreachable: "We couldn't connect to the server. Please check your internet connection and try again in a moment. (Error SC-NET-01)",
+  badReply: "The server sent an unexpected reply. Please try again in a moment. (Error SC-API-02)",
+};
+function connectionError(message, developerHint) {
+  console.error(`${message}\nDeveloper: ${developerHint}`);
+  return Object.assign(new Error(message), import.meta.env.DEV ? { developerHint } : {});
+}
+
 export async function portalApi(url, token, method = "GET", body) {
   let response;
   try {
@@ -40,22 +57,16 @@ export async function portalApi(url, token, method = "GET", body) {
     ...(body ? { body: JSON.stringify(body) } : {}),
     });
   } catch {
-    throw new Error(
-      import.meta.env.PROD
-        ? "The Scratch-card API could not be reached. Please try again shortly."
-        : "The Scratch-card API did not respond. Restart npm run dev and open the URL printed in the terminal.",
-    );
+    throw connectionError(CONNECTION_ERRORS.unreachable,
+      `No response from ${apiUrl(url)}. Start the API with "npm run dev" in Scratch-card/server and reload this page.`);
   }
   const content = await response.text();
   let result;
   try {
     result = JSON.parse(content);
   } catch {
-    throw new Error(
-      import.meta.env.PROD
-        ? "The Scratch-card API is temporarily unavailable. Please try again shortly."
-        : "The Scratch-card API did not respond. Restart npm run dev and open the URL printed in the terminal.",
-    );
+    throw connectionError(CONNECTION_ERRORS.badReply,
+      `${apiUrl(url)} answered HTTP ${response.status} without JSON. The page may point at the wrong server, or the API is restarting.`);
   }
   if (!response.ok) {
     if (response.status === 401 && token)
@@ -93,6 +104,8 @@ const paths = {
   moon: "M21 12.8A9 9 0 0 1 11.2 3 9 9 0 1 0 21 12.8Z",
   sun: "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8 M12 2v2 M12 20v2 M2 12h2 M20 12h2 M5 5l1.5 1.5 M17.5 17.5L19 19 M5 19l1.5-1.5 M17.5 6.5L19 5",
   eye: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12 M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6",
+  user: "M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2 M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8",
+  lock: "M5 11h14v10H5z M8 11V7a4 4 0 0 1 8 0v4 M12 15v2",
   download: "M12 3v12 M7 10l5 5 5-5 M3 17v4h18v-4",
 };
 export function Icon({ name, size = 18 }) {
@@ -159,45 +172,82 @@ const businessLimitFields = [
     required: true,
   },
 ];
-// The dashboard has one consistent Branches & Departments presentation.
-// Keep one-level legacy workspaces operational without changing their saved records.
-const workspaceMode = (item) => ["branch-only", "brand-only"].includes(item?.structureMode)
-  ? item.structureMode : "branch-department";
-// Keep the saved structure/API mode unchanged, but present the hierarchy with
-// the workspace's Brand + Department terminology throughout the dashboard.
-const workspaceLanguageMode = (item) => workspaceMode(item) === "branch-only"
-  ? "brand-only" : "brand-department";
-const brandStructure = (item) => ["brand", "brand-department", "brand-only"].includes(item?.structureMode)
-  || !item?.structureMode;
-const onlyStructure = (item) => workspaceMode(item).endsWith("-only");
+// The server sends each business's effective structure (one of five), and the
+// whole workspace — labels, pages, forms — follows it.
+const workspaceMode = (item) => STRUCTURE_MODES.includes(item?.structureMode)
+  ? item.structureMode : DEFAULT_STRUCTURE_MODE;
+// Platform-wide pages span every business and keep Brand & Department wording.
+const workspaceLanguageMode = (item) => item ? workspaceMode(item) : DEFAULT_STRUCTURE_MODE;
+const brandStructure = (item) => workspaceMode(item).startsWith("brand");
+const onlyStructure = (item) => isSingleLevel(workspaceMode(item));
+const flatStructure = (item) => isFlatStructure(workspaceMode(item));
+// The two stored limits mean different levels in each structure: `department`
+// counts the parent level (or brands) and `branch` counts the units.
+const limitLabel = (mode, key) => {
+  const option = structureOption(mode);
+  if (key === "departmentLimit")
+    return option.parent ? `${option.parent} limit` : mode === "brand-only" ? "Brand limit" : null;
+  if (key === "branchLimit") return mode === "brand-only" ? null : `${option.unit} limit`;
+  return undefined;
+};
 const businessPayload = (values) => ({
   name: values.name,
   website: values.website,
   loginId: values.loginId,
   status: values.status,
+  structureMode: values.structureMode,
+  features: values.features,
   limits: {
     card: Number(values.cardLimit),
+    // Brand only pairs each brand with one internal unit.
     branch: Number(values.structureMode === "brand-only" ? values.departmentLimit : values.branchLimit),
-    department: Number(values.structureMode === "branch-only" ? 0 : values.departmentLimit),
+    department: Number(values.departmentLimit),
     account: Number(values.accountLimit),
   },
 });
+
+// Impactvibes maker mark shown under the sign-in form.
+function ImpactVibesMark() {
+  return (
+    <svg className="p-login-maker" viewBox="0 0 24 24" aria-hidden="true">
+      <defs>
+        <linearGradient id="impactvibes-mark" x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor="#8b5cf6" />
+          <stop offset="1" stopColor="#4c1d95" />
+        </linearGradient>
+      </defs>
+      <circle cx="12" cy="12" r="11" fill="url(#impactvibes-mark)" />
+      <path d="M7.4 7.6 12 16.8l4.6-9.2" fill="none" stroke="#fbbf24" strokeWidth="2.3" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
 
 export function PortalLogin({ onLogin }) {
   const [loginId, setLoginId] = useState(""),
     [password, setPassword] = useState(""),
     [show, setShow] = useState(false),
     [busy, setBusy] = useState(false),
-    [error, setError] = useState("");
+    [error, setError] = useState(""),
+    [recoveryOpen, setRecoveryOpen] = useState(false);
+  // Shares the dashboard's saved theme; the sign-in page starts dark.
+  const [theme, setTheme] = useState(() => {
+    try { return localStorage.getItem("lucky-drop-theme") === "light" ? "light" : "dark"; }
+    catch { return "dark"; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem("lucky-drop-theme", theme); } catch { /* The theme still works without storage. */ }
+  }, [theme]);
   const [platform, setPlatform] = useState({
     platformName: "JustConnect Rewards",
     supportEmail: "",
   });
+  const networkRef = useRef(null);
   useEffect(() => {
     portalApi("/api/platform")
       .then(setPlatform)
       .catch(() => {});
   }, []);
+  useEffect(() => startLoginNetwork(networkRef.current), []);
   const submit = async (event) => {
     event.preventDefault();
     setBusy(true);
@@ -207,56 +257,58 @@ export function PortalLogin({ onLogin }) {
         await portalApi("/api/auth/login", "", "POST", { loginId, password }),
       );
     } catch (err) {
-      setError(err.message);
+      setError({ message: err.message, developerHint: err.developerHint });
     } finally {
       setBusy(false);
     }
   };
   return (
-    <main className="p-login">
+    <main className="p-login" data-theme={theme}>
+      <button type="button" className="p-login-theme" role="switch" aria-checked={theme === "dark"}
+        aria-label="Dark mode" title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+        onClick={() => setTheme((current) => current === "dark" ? "light" : "dark")}>
+        <Icon name={theme === "dark" ? "sun" : "moon"} size={20} />
+      </button>
       <section className="p-login-story">
-        <a className="p-brand" href="/" aria-label="JustConnect home">
-          <JustConnectLogo theme="dark" />
-        </a>
+        <canvas ref={networkRef} className="p-login-network" aria-hidden="true" />
         <div className="p-login-copy">
-          <div className="p-eyebrow">YOUR REWARDS. ONE WORKSPACE.</div>
+          <span className="p-login-pill"><i aria-hidden="true" />{platform.platformName || "JustConnect Rewards"}</span>
           <h1>
             A little surprise.
-            <br />A lasting connection.
+            <br /><em>A lasting connection.</em>
           </h1>
           <p>
-            Create memorable rewards, manage every department, and see how your
-            offers perform.
+            Create memorable scratch-card rewards, follow every redemption as it
+            happens, and run your brands, branches and departments with your whole
+            team — with roles and reports built in.
           </p>
-          <div className="p-login-points">
-            <span>
-              <Icon name="security" /> Secure business workspaces
-            </span>
-            <span>
-              <Icon name="cards" /> Unique, one-time coupon codes
-            </span>
-            <span>
-              <Icon name="analytics" /> Live reward activity
-            </span>
-          </div>
-          <div className="p-login-ticket">
-            <small>YOUR NEXT CUSTOMER MOMENT</small>
-            <strong>Make it rewarding.</strong>
-            <span>Scratch cards • Departments • Insights</span>
-          </div>
+          <ul className="p-login-points">
+            {[
+              ["cards", "Unique, one-time coupon codes"],
+              ["security", "Secure, role-based team access"],
+              ["analytics", "Live reward and redemption reports"],
+            ].map(([icon, text]) => (
+              <li key={icon}><span><Icon name={icon} /></span>{text}</li>
+            ))}
+          </ul>
         </div>
         <small className="p-login-footer">
-          Built for growing businesses and their teams.
+          Trusted rewards for customer-first teams.
         </small>
       </section>
       <section className="p-login-panel">
         <form className="p-login-form" onSubmit={submit}>
-          <JustConnectLogo className="p-login-logo" />
+          <div className="p-login-brand">
+            <JustConnectLogo theme={theme} className="p-login-logo" />
+            <span className="p-login-product">Rewards</span>
+          </div>
           <h2>Welcome back</h2>
           <p>{platform.loginMessage || "Sign in to manage your scratch-card workspace."}</p>
-          <label>
-            Login ID
+          <label htmlFor="portal-login-id">Login ID</label>
+          <div className="p-login-field">
+            <Icon name="user" />
             <input
+              id="portal-login-id"
               type="text"
               placeholder="Enter your login ID"
               autoCapitalize="none"
@@ -266,57 +318,156 @@ export function PortalLogin({ onLogin }) {
               value={loginId}
               onChange={(event) => setLoginId(event.target.value)}
             />
-          </label>
-          <label>
-            Password
-            <div className="p-password">
-              <input
-                type={show ? "text" : "password"}
-                placeholder="Enter your password"
-                autoComplete="current-password"
-                required
-                value={password}
-                onChange={(event) => setPassword(event.target.value)}
-              />
-              <button
-                type="button"
-                onClick={() => setShow(!show)}
-                aria-label="Toggle password visibility"
-              >
-                <Icon name="eye" />
-              </button>
-            </div>
-          </label>
+          </div>
+          {/* Kept outside the label so the field's name stays "Password". */}
+          <div className="p-login-label-row">
+            <label htmlFor="portal-password">Password</label>
+            <button type="button" className="p-login-forgot" aria-expanded={recoveryOpen}
+              aria-controls="portal-password-help" onClick={() => setRecoveryOpen((open) => !open)}>
+              Forgot password?
+            </button>
+          </div>
+          <div className="p-login-field p-password">
+            <Icon name="lock" />
+            <input
+              id="portal-password"
+              type={show ? "text" : "password"}
+              placeholder="Enter your password"
+              autoComplete="current-password"
+              required
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+            />
+            <button
+              type="button"
+              onClick={() => setShow(!show)}
+              aria-label="Toggle password visibility"
+            >
+              <Icon name="eye" />
+            </button>
+          </div>
+          {/* Passwords are stored as one-way hashes, so only an administrator can set a new one. */}
+          <p id="portal-password-help" className="p-login-recovery" role="status" hidden={!recoveryOpen}>
+            Passwords are protected and can't be recovered. Ask your business administrator,
+            or the platform super administrator, to reset it for you
+            {platform.supportEmail ? <>, or <a href={`mailto:${platform.supportEmail}`}>email support</a></> : null}.
+          </p>
           {error && (
-            <div className="p-alert error" role="alert">
-              {error}
+            <div className="p-alert error p-login-error" role="alert">
+              <span>{error.message}</span>
+              {/* Only local development builds carry this hint. */}
+              {error.developerHint && <small>Developer: {error.developerHint}</small>}
             </div>
           )}
-          <button className="p-button primary" disabled={busy}>
-            {busy ? "Signing in…" : "Sign in to dashboard"}
+          <button className="p-login-submit" disabled={busy}>
+            {busy ? "Signing in…" : "Sign in"}
             <Icon name="arrow" />
           </button>
-          <small>
+          <div className="p-login-help">
             {platform.supportEmail ? (
               <a href={`mailto:${platform.supportEmail}`}>
                 Need access? Contact support.
               </a>
             ) : (
-              "Need access? Contact your business administrator."
+              <small>Need access? Contact your business administrator.</small>
             )}
-          </small>
-          {platform.supportUrl && (
-            <a className="p-support-link" href={platform.supportUrl} target="_blank" rel="noopener noreferrer">
-              Visit support website <Icon name="arrow" size={16} />
-            </a>
-          )}
+            {platform.supportUrl && (
+              <a className="p-support-link" href={platform.supportUrl} target="_blank" rel="noopener noreferrer">
+                Visit support website <Icon name="arrow" size={16} />
+              </a>
+            )}
+          </div>
+          <footer className="p-login-maker-line">
+            <ImpactVibesMark />
+            <span>A product by <b>Impactvibes Pvt Ltd.</b></span>
+          </footer>
         </form>
-        <span className="p-legal">
-          {platform.platformName} • Business rewards platform
-        </span>
       </section>
     </main>
   );
+}
+
+// What saving a different structure does to an existing business.
+function structureChangeNote(current, next) {
+  const from = structureOption(current), to = structureOption(next);
+  // Brand only stores its brands as a parent level too.
+  const parentLevel = from.parent || (current === "brand-only" ? "Brand" : "");
+  const consequence = next === "brand-only"
+    ? "Every brand keeps exactly one redemption unit: units without a brand become brands of their own, and brands without a unit get one. A brand with several units must be reorganised first."
+    : isFlatStructure(next) && parentLevel
+      ? `The ${parentLevel.toLowerCase()} level is hidden, not deleted, so switching back restores it. New cards show no ${parentLevel.toLowerCase()} logo.`
+      : to.parent && isFlatStructure(current)
+        ? `${from.unitPlural} without a ${to.parent.toLowerCase()} appear as unassigned. Add ${to.parentPlural.toLowerCase()} and assign them from the structure page.`
+        : "Records are kept; only the names, pages and forms change.";
+  return `Saving switches the whole business from ${from.label} to ${to.label}: navigation, labels, card creation and staff logins all follow it. Coupons, staff and history are kept. ${consequence}`;
+}
+
+// Five structures, shown as cards. Labels stay as written: they name levels.
+function StructurePicker({ field, value, onChange }) {
+  return <fieldset className="p-editor-wide p-structure-picker">
+    <legend>{field.label}</legend>
+    {field.help && <p className="p-field-help">{field.help}</p>}
+    <div className="p-structure-options">
+      {STRUCTURE_OPTIONS.map((option) => <label key={option.value}
+        className={`p-structure-option${value === option.value ? " is-selected" : ""}`}>
+        <input type="radio" name={field.key} value={option.value} checked={value === option.value}
+          onChange={() => onChange(option.value)} />
+        <span className="p-structure-diagram" aria-hidden="true">
+          {option.parent ? <><i>{option.parent}</i><em /><i>{option.unit}</i></> : <i>{option.unit}</i>}
+        </span>
+        <b>{option.label}</b>
+        <small>{option.description}</small>
+        {field.current === option.value && <span className="p-structure-current">Current</span>}
+      </label>)}
+    </div>
+    {field.current && value !== field.current && <p className="p-alert p-structure-change" role="status">
+      {structureChangeNote(field.current, value)}
+    </p>}
+  </fieldset>;
+}
+
+// Every switchable feature, grouped the way the super administrator thinks about them.
+function FeatureSwitches({ field, value, structureMode, onChange }) {
+  const features = resolveFeatures({ features: value });
+  const enabled = BUSINESS_FEATURES.filter((feature) => features[feature.key]).length;
+  const setAll = (keys, on) => onChange({ ...features, ...Object.fromEntries(keys.map((key) => [key, on])) });
+  const units = structureOption(structureMode).units;
+  return <fieldset className="p-editor-wide p-feature-control">
+    <legend>{field.label}</legend>
+    <div className="p-feature-summary">
+      <span><b>{enabled}</b> of {BUSINESS_FEATURES.length} features on</span>
+      <div>
+        <button type="button" className="p-button small" disabled={enabled === BUSINESS_FEATURES.length}
+          onClick={() => setAll(BUSINESS_FEATURES.map((feature) => feature.key), true)}>Turn everything on</button>
+        <button type="button" className="p-button small" disabled={!enabled}
+          onClick={() => setAll(BUSINESS_FEATURES.map((feature) => feature.key), false)}>Turn everything off</button>
+      </div>
+    </div>
+    {FEATURE_GROUPS.map((group) => {
+      const keys = group.features.map((feature) => feature.key);
+      const groupEnabled = keys.filter((key) => features[key]).length;
+      return <section key={group.id} className="p-feature-group" aria-labelledby={`feature-group-${group.id}`}>
+        <header>
+          <div>
+            <h3 id={`feature-group-${group.id}`}>{group.title} <span>{groupEnabled}/{keys.length}</span></h3>
+            <p>{group.description}</p>
+          </div>
+          <button type="button" className="p-button small" onClick={() => setAll(keys, groupEnabled !== keys.length)}>
+            {groupEnabled === keys.length ? "Turn group off" : "Turn group on"}
+          </button>
+        </header>
+        <div className="p-feature-grid">
+          {group.features.map((feature) => <label key={feature.key}
+            className={`p-feature-switch${features[feature.key] ? " is-on" : ""}`}>
+            <input type="checkbox" role="switch" checked={features[feature.key]}
+              onChange={(event) => onChange({ ...features, [feature.key]: event.target.checked })} />
+            <span className="p-switch-track" aria-hidden="true" />
+            <span><b>{feature.label}</b><small>{feature.description.replace("{units}", units)}</small></span>
+          </label>)}
+        </div>
+      </section>;
+    })}
+  </fieldset>;
 }
 
 function Editor({ editor, onClose, onSave }) {
@@ -393,13 +544,17 @@ function Editor({ editor, onClose, onSave }) {
           <span>{ui("Coupons to delete")}: <strong>{editor.deletionSummary.count}</strong></span>
         </div>}
         <div className="p-editor-fields">
-          {editor.fields.filter(field => !(field.key === "departmentLimit" && values.structureMode === "branch-only")
-            && !(field.key === "branchLimit" && values.structureMode === "brand-only")).map((field) => (
+          {editor.fields.filter(field => !values.structureMode || limitLabel(values.structureMode, field.key) !== null).map((field) =>
+            field.type === "structure" ? (
+              <StructurePicker key={field.key} field={field} value={values[field.key]}
+                onChange={(structureMode) => setValues({ ...values, [field.key]: structureMode })} />
+            ) : field.type === "features" ? (
+              <FeatureSwitches key={field.key} field={field} value={values[field.key]} structureMode={values.structureMode}
+                onChange={(features) => setValues({ ...values, [field.key]: features })} />
+            ) : (
             <label key={field.key}>
-              {field.key === "branchLimit" && ["brand-department", "branch-department"].includes(values.structureMode) ? "Department limit"
-                : field.key === "departmentLimit" && values.structureMode === "branch-department" ? "Branch limit"
-                  : field.key === "departmentLimit" && brandStructure({ structureMode: values.structureMode }) ? "Brand limit"
-                  : ui(field.label)}
+              {/* Limit names depend on the chosen structure and are already final wording. */}
+              {(values.structureMode && limitLabel(values.structureMode, field.key)) || ui(field.label)}
               {field.type === "select" ? (
                 <select
                   required={field.required}
@@ -507,7 +662,7 @@ function Editor({ editor, onClose, onSave }) {
 
 function RedemptionResultDialog({ feedback, onClose, structureMode }) {
   const ui = useWorkspaceText();
-  const singleLevel = structureMode === "branch-only" || structureMode === "brand-only";
+  const singleLevel = isSingleLevel(structureMode);
   const buttonRef = useRef(null);
   const success = feedback.type === "success";
   const details = feedback.coupon || feedback.details;
@@ -833,11 +988,12 @@ const resizeDrafts = (items, count, factory) => [
 ];
 
 const activeCount = (items) => (items || []).filter((item) => item.status !== "deleted").length;
+const countOf = (count, one, many) => `${count} ${count === 1 ? one : many}`;
 const hasBranchCapacity = (item) => Boolean(item) && (!item.limits?.branch
   || activeCount(item.branches) < item.limits.branch);
 const hasDepartmentCapacity = (item) => Boolean(item) && (!item.limits?.department
   || activeCount(item.departments) < item.limits.department);
-const hasHierarchyCapacity = (item) => workspaceMode(item) === "branch-only"
+const hasHierarchyCapacity = (item) => flatStructure(item)
   ? hasBranchCapacity(item) : hasBranchCapacity(item) && hasDepartmentCapacity(item);
 
 function DepartmentBranchEditor({ businesses, initialBusinessId, onClose, onSave, language }) {
@@ -887,7 +1043,7 @@ function DepartmentBranchEditor({ businesses, initialBusinessId, onClose, onSave
   };
   if (onlyStructure(selectedBusiness)) return <div className="p-backdrop">
     <form className="p-dialog p-department-editor" role="dialog" aria-modal="true"
-      aria-label={workspaceMode(selectedBusiness) === "brand-only" ? "Add brand" : "Add branch"}
+      aria-label={ui("Add branch")}
       onSubmit={async event => {
         event.preventDefault(); setBusy(true); setError("");
         try { await onSave({ businessId, mode: workspaceMode(selectedBusiness), name: singleName.trim() }); }
@@ -895,7 +1051,7 @@ function DepartmentBranchEditor({ businesses, initialBusinessId, onClose, onSave
         finally { setBusy(false); }
       }}>
       <div className="p-dialog-head"><div><span className="p-eyebrow">PLATFORM STRUCTURE</span>
-        <h2>{workspaceMode(selectedBusiness) === "brand-only" ? "Add brand" : "Add branch"}</h2></div>
+        <h2>{ui("Add branch")}</h2></div>
         <button type="button" className="p-icon-button" onClick={onClose} disabled={busy} aria-label="Close dialog"><Icon name="close" /></button>
       </div>
       <div className="p-editor-fields">
@@ -905,10 +1061,10 @@ function DepartmentBranchEditor({ businesses, initialBusinessId, onClose, onSave
           {businesses.map(item => <option key={item.businessId} value={item.businessId}
             disabled={!hasHierarchyCapacity(item)}>{item.name}</option>)}
         </select></label>
-        <label>{workspaceMode(selectedBusiness) === "brand-only" ? "Brand name" : "Branch name"}
+        <label>{ui("Branch name")}
           <input required maxLength="60" value={singleName} onChange={event => setSingleName(event.target.value)} /></label>
       </div>
-      {error && <div className="p-alert error" role="alert">{error}</div>}
+      {error && <div className="p-alert error" role="alert">{ui(error)}</div>}
       <footer><button type="button" className="p-button" onClick={onClose} disabled={busy}>Cancel</button>
         <button className="p-button primary" disabled={busy || !hasHierarchyCapacity(selectedBusiness)}>{busy ? "Saving…" : "Create"}</button></footer>
     </form>
@@ -1341,8 +1497,14 @@ export default function Portal({
     item.departmentId === branchStaffBranch?.departmentId);
   const branchStaffLocationName = branchStaffLocation?.name
     || ui(branchStaffBranch?.departmentId ? "Unavailable department" : "Unassigned");
-  const staffUnitName = workspaceMode(business) === "brand-only" ? "brand"
-    : onlyStructure(business) ? "branch" : "department";
+  const staffUnitName = structureOption(workspaceMode(business)).unit.toLowerCase();
+  // Switches a super administrator set for this business. Workspace pages and
+  // permissions bind its own accounts; super administrators keep full access.
+  const businessFeatures = resolveFeatures(business);
+  const allowed = (key) => platformAdmin || businessFeatures[key];
+  const canEditStructure = (item = business) => ["super-admin", "business", "admin"].includes(session.user.role)
+    && (platformAdmin || resolveFeatures(item).structureManagement);
+  const canCreateCards = businessFeatures.singleCards || businessFeatures.bulkGeneration;
   useEffect(() => {
     try {
       sessionStorage.setItem("scratch-card-dashboard-return", location.href);
@@ -1367,8 +1529,8 @@ export default function Portal({
   const admin = ["super-admin", "business", "admin"].includes(
     session.user.role,
   );
-  const canManageWorkspace = ["super-admin", "business", "admin"].includes(session.user.role);
-  const canRenameWorkspace = ["super-admin", "business"].includes(session.user.role);
+  const canManageProfile = ["super-admin", "business", "admin"].includes(session.user.role);
+  const canRenameProfile = ["super-admin", "business"].includes(session.user.role);
   const canCreate = !["viewer", "branch-staff"].includes(session.user.role);
   const nav = global
     ? [
@@ -1391,17 +1553,25 @@ export default function Portal({
         ["Redemption history", "audit"],
       ] : [
         ["Overview", "overview"],
-        ...(canCreate ? [["Create scratch card", "plus"]] : []),
-        ["Campaigns", "campaign"],
-        ["Coupons", "cards"],
+        ...(canCreate && canCreateCards ? [["Create scratch card", "plus"]] : []),
+        ...(allowed("campaignsPage") ? [["Campaigns", "campaign"]] : []),
+        ...(allowed("couponsPage") ? [["Coupons", "cards"]] : []),
         ["Branches", "branches"],
-        ...(admin ? [["Branch staff", "team"]] : []),
-        ...(admin ? [["Card image settings", "settings"]] : []),
+        ...(admin && allowed("staffManagement") ? [["Branch staff", "team"]] : []),
+        ...(admin && allowed("cardImageSettings") ? [["Card image settings", "settings"]] : []),
         ["Business settings", "settings"],
       ];
+  // Pages a super administrator can still open although the business cannot.
+  const offForBusiness = {
+    Campaigns: !businessFeatures.campaignsPage,
+    Coupons: !businessFeatures.couponsPage,
+    "Branch staff": !businessFeatures.staffManagement,
+    "Card image settings": !businessFeatures.cardImageSettings,
+  };
+  const navNames = nav.map(([name]) => name).join("|");
   useEffect(() => {
-    if (!nav.some(([name]) => name === tab)) setTab("Overview");
-  }, [global, canCreate, branchStaff, tab]);
+    if (!navNames.split("|").includes(tab)) setTab("Overview");
+  }, [navNames, tab]);
   const api = useCallback(
     (url, method = "GET", body) => portalApi(url, session.token, method, body),
     [session.token],
@@ -1710,11 +1880,16 @@ export default function Portal({
     const { confirmPassword, ...payload } = values;
     return payload;
   };
+  const structureField = {
+    key: "structureMode", label: "Business structure", type: "structure",
+    help: "Choose how this business is organised. Its navigation, labels, card creation and staff logins all follow this choice.",
+  };
+  const featuresField = { key: "features", label: "Features & permissions", type: "features" };
   const createBusiness = () =>
     setEditor({
       title: "Create business workspace",
       wide: true,
-      fields: [...businessFields, businessLoginIdField, ...accountPasswordFields, ...businessLimitFields],
+      fields: [...businessFields, businessLoginIdField, ...accountPasswordFields, structureField, ...businessLimitFields, featuresField],
       description:
         "Enter a 6–16 character login ID using letters and numbers, or leave it empty to generate one automatically. Enter the owner password manually. The account limit includes the owner login; use 0 for unlimited.",
       values: {
@@ -1723,7 +1898,8 @@ export default function Portal({
         departmentLimit: config?.defaultLimits?.department ?? config?.defaultLimits?.branch ?? 2,
         accountLimit: config?.defaultLimits?.account ?? 1,
         loginId: "",
-        structureMode: "branch-department",
+        structureMode: DEFAULT_STRUCTURE_MODE,
+        features: resolveFeatures({}),
       },
       save: (values) => {
         const payload = manualPasswordPayload(values);
@@ -1793,7 +1969,7 @@ export default function Portal({
       title: `Manage ${item.name}`,
       wide: true,
       description:
-        "Enter a custom owner login ID, click Generate new to preview one, or leave it empty to generate one automatically when you save. Limits apply to this business only; use 0 for unlimited.",
+        "Choose this business's structure and exactly which features it can use. Enter a custom owner login ID, click Generate new to preview one, or leave it empty to generate one automatically when you save. Limits apply to this business only; use 0 for unlimited.",
       fields: [
         businessFields[0],
         businessFields[1],
@@ -1802,7 +1978,6 @@ export default function Portal({
           required: false,
           actionLabel: "Generate new",
           generateValue: randomLoginId },
-        ...businessLimitFields,
         {
           key: "status",
           label: "Workspace access",
@@ -1812,6 +1987,9 @@ export default function Portal({
             label: value,
           })),
         },
+        { ...structureField, current: workspaceMode(item) },
+        ...businessLimitFields,
+        featuresField,
       ],
       values: {
         ...item,
@@ -1821,7 +1999,11 @@ export default function Portal({
         departmentLimit: item.limits.department,
         accountLimit: item.limits.account,
         structureMode: workspaceMode(item),
+        features: resolveFeatures(item),
       },
+      successMessage: (result) => result?.structureChanged
+        ? `Saved. The whole ${item.name} workspace now follows its new structure.`
+        : "Changes saved successfully.",
       save: (values) => {
         const payload = businessPayload(values);
         return api(`/api/portal/businesses/${item.businessId}`, "PATCH", payload);
@@ -1846,9 +2028,9 @@ export default function Portal({
     });
   const createDepartmentHierarchy = () => setDepartmentEditor(true);
   const saveDepartmentHierarchy = async ({ businessId, departments, mode, name }) => {
-    if (mode === "branch-only") {
+    if (isFlatStructure(mode)) {
       await api(`/api/portal/businesses/${businessId}/branches`, "POST", { name });
-      setDepartmentEditor(false); setNotice(`${name} branch created successfully.`); await refresh(); return;
+      setDepartmentEditor(false); setNotice(`${name} was created successfully.`); await refresh(); return;
     }
     if (mode === "brand-only") {
       await api(`/api/portal/businesses/${businessId}/departments/branches`, "POST", {
@@ -2020,16 +2202,22 @@ export default function Portal({
     try {
       const result = await api(`/api/portal/businesses/${encodeURIComponent(business.businessId)}/accounts-export`);
       const { default: write } = await import("write-excel-file/universal");
-      const labels = ["Business", "Account name", "Role", "Brand", "Department", "Login ID", "Password", "Access"];
+      // Columns follow the business's structure: parent level, then unit.
+      const mode = workspaceMode(business), level = structureOption(mode);
+      const levels = [
+        ...(level.parent || mode === "brand-only" ? [[level.parent || "Brand", "branch"]] : []),
+        ...(mode === "brand-only" ? [] : [[level.unit, "department"]]),
+      ];
+      const labels = ["Business", "Account name", "Role", ...levels.map(([label]) => label), "Login ID", "Password", "Access"];
       const rows = result.accounts.map(account => [result.business.name, account.name, account.role,
-        account.branch, account.department, account.loginId, account.password, account.status]
+        ...levels.map(([, key]) => account[key]), account.loginId, account.password, account.status]
         .map(value => ({ value: String(value ?? ""), type: String, wrap: true })));
       const blob = await write([
         labels.map(value => ({ value, fontWeight: "bold", backgroundColor: "#002B5C", textColor: "#FFFFFF" })),
         ...rows,
       ], {
         sheet: "Business accounts",
-        columns: [30, 28, 24, 24, 24, 28, 24, 16].map(width => ({ width })),
+        columns: [30, 28, 24, ...levels.map(() => 24), 28, 24, 16].map(width => ({ width })),
         stickyRowsCount: 1,
       }).toBlob();
       const filename = result.business.name.replace(/[^a-z0-9_-]+/gi, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "business";
@@ -2052,7 +2240,10 @@ export default function Portal({
     setError("");
     try {
       const { default: write } = await import("write-excel-file/universal");
-      const labels = [...t("excelHeaders"), ui("Expiry date"), ui("WhatsApp number"), ui("Department"), ui("Branch")],
+      // One-level workspaces have no parent level column.
+      const parentColumn = global || !onlyStructure(business);
+      const labels = [...t("excelHeaders"), ui("Expiry date"), ui("WhatsApp number"),
+          ...(parentColumn ? [ui("Department")] : []), ui("Branch")],
         rows = visibleCards.map((item) =>
           [
             item.couponCode,
@@ -2076,7 +2267,7 @@ export default function Portal({
             scratchCardUrl(item.slug),
             item.expiresAt ? localizedDate(item.expiresAt) : ui("No expiry"),
             item.customerPhone || "—",
-            couponLocationName(item),
+            ...(parentColumn ? [couponLocationName(item)] : []),
             couponDepartmentName(item),
           ].map((value) => ({ value: String(value ?? "") })),
         );
@@ -2175,11 +2366,12 @@ export default function Portal({
     setError("");
     try {
       const { default: write } = await import("write-excel-file/universal");
-      const labels = ["Department", "Branch", ...(global ? ["Business"] : []), "Scratch cards", "Redeemed", "Conversion", "Address", "Access"].map((label) => ui(label));
+      const parentColumn = global || !onlyStructure(business);
+      const labels = [...(parentColumn ? ["Department"] : []), "Branch", ...(global ? ["Business"] : []), "Scratch cards", "Redeemed", "Conversion", "Address", "Access"].map((label) => ui(label));
       const rows = visibleBranches.map((branch) => {
         const activity = branchActivity(branch);
         return [
-          { value: branch.departmentName || "Unassigned" },
+          ...(parentColumn ? [{ value: branch.departmentName || "Unassigned" }] : []),
           { value: branch.name },
           ...(global ? [{ value: branch.businessName }] : []),
           { value: activity.total, type: Number },
@@ -2328,7 +2520,7 @@ export default function Portal({
               >
                 {ui("Copy link")}
               </button>
-              {canCreate && !item.revealed && !item.deletedAt && (
+              {canCreate && allowed("couponDisable") && !item.revealed && !item.deletedAt && (
                 <button
                   disabled={busy}
                   onClick={() =>
@@ -2342,7 +2534,7 @@ export default function Portal({
                   {ui(item.disabled ? "Enable" : "Disable")}
                 </button>
               )}
-              {showPhone && admin && (
+              {showPhone && admin && allowed("couponDeletion") && (
                 <button type="button" className="danger" disabled={busy}
                   onClick={() => requestDeleteCoupon(businesses.find(value => value.businessId === item.businessId)
                     || { businessId: item.businessId, name: item.senderName }, item)}>
@@ -2383,10 +2575,10 @@ export default function Portal({
             <button className="p-button primary" type="submit" disabled={busy || !redemptionCode.trim()}>
               <Icon name="check" />{busy ? "Checking…" : "Redeem coupon"}
             </button>
-            <button className="p-button p-scan-button" type="button" disabled={busy}
+            {businessFeatures.qrRedemption && <button className="p-button p-scan-button" type="button" disabled={busy}
               onClick={() => setScannerOpen(true)}>
               <span className="p-scan-icon" aria-hidden="true" />Scan QR code
-            </button>
+            </button>}
           </div>
         </form>
       </article>
@@ -2454,10 +2646,10 @@ export default function Portal({
               <button className="p-button primary" type="submit" disabled={busy || !redemptionCode.trim()}>
                 <Icon name="check" />{busy ? "Checking…" : "Redeem coupon"}
               </button>
-              <button className="p-button p-scan-button" type="button" disabled={busy}
+              {businessFeatures.qrRedemption && <button className="p-button p-scan-button" type="button" disabled={busy}
                 onClick={() => setScannerOpen(true)}>
                 <span className="p-scan-icon" aria-hidden="true" />Scan QR code
-              </button>
+              </button>}
             </div>
           </form>
         </article>
@@ -2504,7 +2696,7 @@ export default function Portal({
             ? `Monitor coupons and redemption activity for ${business?.name || "your business"}.`
             : ui("Manage rewards, monitor activity, and keep your team in sync.")}</p>
         </div>
-        {!branchStaff && <button
+        {!branchStaff && (global || canCreateCards) && <button
           className="p-button primary"
           onClick={
             global ? createBusiness : () => navigate("Create scratch card")
@@ -2581,17 +2773,17 @@ export default function Portal({
               </button>
             </div>
           )}
-          <div>
+          {allowed("campaignsPage") && <div>
             <Icon name="cards" />
             <span>
               <b>{ui("{count} campaigns", { count: campaigns.length })}</b>
               <small>{ui("Grouped scratch-card rewards")}</small>
             </span>
             {!branchStaff && <button onClick={() => navigate("Campaigns")}>{ui("View")}</button>}
-          </div>
+          </div>}
         </article>
       </div>
-      <article className="p-card">
+      {allowed("couponsPage") && <article className="p-card">
         <div className="p-card-title">
           <div>
             <h2>{ui("Recent scratch cards")}</h2>
@@ -2605,10 +2797,12 @@ export default function Portal({
           </button>
         </div>
         {cardsTable(cards.slice(0, 5))}
-      </article>
+      </article>}
     </>
   );
   const render = () => {
+    // A page turned off for this business redirects to Overview on the next render.
+    if (tab !== "Overview" && !navNames.split("|").includes(tab)) return null;
     if (tab === "Overview") return branchStaff ? branchStaffOverview : overview;
     if (branchStaff && tab === "Redeem coupon") return branchRedemptionDesk();
     if (branchStaff && tab === "Redemption history") return branchRedemptionHistory();
@@ -2655,13 +2849,17 @@ export default function Portal({
               "Business",
               "Owner login ID",
               "Business limits",
-              "Structure units",
+              "Structure & features",
               "Access",
               "Actions",
             ]}
             empty={!rows.length}
           >
-            {rows.map((item) => (
+            {rows.map((item) => {
+              const mode = workspaceMode(item), option = structureOption(mode);
+              const parentPlural = (option.parentPlural || (mode === "brand-only" ? "Brands" : "")).toLowerCase();
+              const features = resolveFeatures(item);
+              return (
               <tr key={item.businessId}>
                 <td>
                   <div className="p-business-name">
@@ -2675,13 +2873,20 @@ export default function Portal({
                 <td className="p-code">{item.loginId || item.loginEmail}</td>
                 <td>
                   <small>{item.limits.card || "Unlimited"} scratch cards</small>
-                  {workspaceMode(item) !== "brand-only" && <small>{item.limits.branch || "Unlimited"} {onlyStructure(item) ? "branches" : "departments"}</small>}
-                  {workspaceMode(item) !== "branch-only" && <small>{item.limits.department || "Unlimited"} {brandStructure(item) ? "brands" : "branches"}</small>}
+                  {parentPlural && <small>{item.limits.department || "Unlimited"} {parentPlural}</small>}
+                  {mode !== "brand-only" && <small>{item.limits.branch || "Unlimited"} {option.unitPlural.toLowerCase()}</small>}
                   <small>
                     {item.limits.account || "Unlimited"} business accounts
                   </small>
                 </td>
-                <td>{workspaceMode(item) === "brand-only" ? activeCount(item.departments) : activeCount(item.branches)} {workspaceMode(item) === "brand-only" ? "brands" : onlyStructure(item) ? "branches" : "departments"}</td>
+                <td>
+                  <b>{option.label}</b>
+                  <small>{[
+                    parentPlural && countOf(activeCount(item.departments), (option.parent || "Brand").toLowerCase(), parentPlural),
+                    mode !== "brand-only" && countOf(activeCount(item.branches), option.unit.toLowerCase(), option.unitPlural.toLowerCase()),
+                  ].filter(Boolean).join(" · ")}</small>
+                  <small>{BUSINESS_FEATURES.filter((feature) => features[feature.key]).length} of {BUSINESS_FEATURES.length} features on</small>
+                </td>
                 <td>
                   <Badge status={item.status} />
                 </td>
@@ -2759,7 +2964,8 @@ export default function Portal({
                   </details>
                 </td>
               </tr>
-            ))}
+              );
+            })}
           </Table>
         </article>
       );
@@ -2814,13 +3020,13 @@ export default function Portal({
                   <Badge status={item.status} />
                 </td>
                 <td>
-                  {admin && (
+                  {canEditStructure(businesses.find(value => value.businessId === item.businessId)) && (
                     <div className="p-row-actions">
                       {!deleted && <button
                         onClick={() =>
                           setEditor({
                             title: "Edit branch",
-                            fields: [...branchFields, ...(workspaceMode(businesses.find(value => value.businessId === item.businessId)) === "branch-only" ? [] : [{ key: "departmentId", label: "Department", type: "select",
+                            fields: [...branchFields, ...(flatStructure(businesses.find(value => value.businessId === item.businessId)) ? [] : [{ key: "departmentId", label: "Department", type: "select",
                               options: [{ value: "", label: "Unassigned" }, ...(businesses.find((value) => value.businessId === item.businessId)?.departments || [])
                                 .filter((department) => (department.status || "active") === "active")
                                 .map((department) => ({ value: department.departmentId, label: department.name }))] }])],
@@ -2872,10 +3078,16 @@ export default function Portal({
             })}
           </Table>
       );
-      if (!global && workspaceMode(business) === "branch-only") return <article className="p-card">
-        <h2>Branches</h2>{renderDepartments(visibleBranches)}
+      // Business accounts may view a structure their administrator manages.
+      const structureLocked = !global && admin && !canEditStructure() && <div className="p-info" role="note">
+        {ui("Your administrator manages this structure. You can view it here.")}
+      </div>;
+      if (!global && flatStructure(business)) return <article className="p-card">
+        {structureLocked}
+        <h2>{ui("Branches")}</h2>{renderDepartments(visibleBranches)}
       </article>;
       if (!global && workspaceMode(business) === "brand-only") return <article className="p-card">
+        {structureLocked}
         <h2>Brands</h2>
         <div className="p-department-groups">{groups.map(group => {
           const activity = group.rows.reduce((total, row) => {
@@ -2884,13 +3096,13 @@ export default function Portal({
           return <div className="p-department-control" key={group.key}>
             <span><b>{group.name}</b><small>{activity.total} scratch cards · {activity.redeemed} redeemed</small></span>
             <Badge status={group.status || "active"} />
-            {admin && !group.unassigned && group.status !== "deleted" && <button type="button" onClick={() => setEditor({
+            {canEditStructure() && !group.unassigned && group.status !== "deleted" && <button type="button" onClick={() => setEditor({
               title: "Edit brand", fields: [{ key: "name", label: "Brand name", required: true, maxLength: 60 }],
               values: { name: group.name },
               save: values => api(`/api/portal/businesses/${group.businessId}/brand-settings/${group.departmentId}`,
                 "PATCH", { name: values.name }),
             })}>Edit brand</button>}
-            {admin && !group.unassigned && group.status !== "deleted" && <button className="danger" disabled={busy}
+            {canEditStructure() && !group.unassigned && group.status !== "deleted" && <button className="danger" disabled={busy}
               onClick={() => setStructureToDelete({ resource: "departments", item: group })}>Delete brand</button>}
             {admin && group.status === "deleted" && platformAdmin && <button className="restore" disabled={busy}
               onClick={() => mutate(() => api(`/api/portal/businesses/${group.businessId}/departments/${group.departmentId}/restore`, "POST", {}))}>Restore brand</button>}
@@ -2903,6 +3115,7 @@ export default function Portal({
           {global && <div className="p-info">
             Platform control shows departments across every business. Filter by business, review coupon performance, change access, or open the business workspace directly.
           </div>}
+          {structureLocked}
           <section className="p-department-controls" aria-label={ui("Department controls")}>
             <strong>{ui("Departments")}</strong>
             <div className="p-department-groups">
@@ -2919,7 +3132,8 @@ export default function Portal({
                       <small className="p-branch-count">{department.rows.length} {ui(department.rows.length === 1 ? "Branch" : "Branches")}</small>
                     </button>
                     {!department.unassigned && <Badge status={department.status || "active"} />}
-                    {admin && !department.unassigned && department.status !== "deleted" && <button type="button" className="brand-edit"
+                    {canEditStructure(businesses.find(item => item.businessId === department.businessId))
+                      && !department.unassigned && department.status !== "deleted" && <button type="button" className="brand-edit"
                       onClick={() => setEditor({
                         title: brandStructure(businesses.find(item => item.businessId === department.businessId)) ? "Edit brand" : "Edit department",
                         description: brandStructure(businesses.find(item => item.businessId === department.businessId))
@@ -2930,7 +3144,8 @@ export default function Portal({
                         save: (values) => api(`/api/portal/businesses/${department.businessId}/brand-settings/${department.departmentId}`,
                           "PATCH", { name: values.name }),
                       })}>{brandStructure(businesses.find(item => item.businessId === department.businessId)) ? ui("Edit brand") : ui("Edit department")}</button>}
-                    {admin && !department.unassigned && department.status !== "deleted" && <button className="danger" disabled={busy}
+                    {canEditStructure(businesses.find(item => item.businessId === department.businessId))
+                      && !department.unassigned && department.status !== "deleted" && <button className="danger" disabled={busy}
                       onClick={() => setStructureToDelete({ resource: "departments", item: department })}>{ui("Delete department")}</button>}
                     {admin && !department.unassigned && department.status === "deleted" && platformAdmin && <button className="restore" disabled={busy} onClick={() =>
                       mutate(() => api(`/api/portal/businesses/${department.businessId}/departments/${department.departmentId}/restore`, "POST", {}))
@@ -3432,7 +3647,7 @@ export default function Portal({
         </article>
       );
     if (tab === "Card image settings" && admin && business) return <BrandSettings key={business.businessId}
-      business={business} onManageBrands={createDepartmentHierarchy}
+      business={business} onManageBrands={canEditStructure() ? createDepartmentHierarchy : undefined}
       save={async (suffix, values) => {
         const result = await api(`/api/portal/businesses/${workspaceId}/brand-settings${suffix}`, "PATCH", values);
         await refresh(true);
@@ -3442,6 +3657,12 @@ export default function Portal({
       const accountLoginId = platformAdmin
         ? business?.loginId || business?.loginEmail
         : session.user.loginId || session.user.email;
+      // The super administrator decides whether this business edits its own profile.
+      const profileEditable = allowed("profileEditing");
+      const canManageWorkspace = canManageProfile && profileEditable;
+      const canRenameWorkspace = canRenameProfile && profileEditable;
+      const option = structureOption(workspaceMode(business));
+      const parentPlural = option.parentPlural || (workspaceMode(business) === "brand-only" ? "Brands" : "");
       const passwordFields = [
         ...(!platformAdmin ? [{ key: "currentPassword", label: "Current password", type: "password", required: true }] : []),
         { key: "password", label: "New password", type: "password", minLength: 10, required: true },
@@ -3479,6 +3700,7 @@ export default function Portal({
               <div><span className="p-eyebrow">WORKSPACE PROFILE</span><h2>Business information</h2></div>
             </div>
             <p>Manage the business identity used throughout the dashboard and on newly created scratch cards.</p>
+            {!profileEditable && <div className="p-info" role="note">Your administrator manages this business profile and its default colours.</div>}
             <form onSubmit={(event) => {
               event.preventDefault();
               const form = new FormData(event.currentTarget);
@@ -3585,12 +3807,14 @@ export default function Portal({
           <article className="p-card p-settings">
             <h2>Workspace usage & limits</h2>
             <dl className="p-business-usage">
+              <div><dt>Structure</dt><dd>{option.label}</dd></div>
               <div><dt>Scratch cards</dt><dd>{cards.length} / {business?.limits?.card || "Unlimited"}</dd></div>
+              {/* Stored parents are "departments" and units "branches"; the translator names both per structure. */}
+              {parentPlural && <div><dt>{ui(workspaceMode(business) === "brand-only" ? "Branches" : "Departments")}</dt><dd>{activeCount(business?.departments)} / {business?.limits?.department || "Unlimited"}</dd></div>}
               {workspaceMode(business) !== "brand-only" && <div><dt>{ui("Branches")}</dt><dd>{activeCount(business?.branches)} / {business?.limits?.branch || "Unlimited"}</dd></div>}
-              {workspaceMode(business) !== "branch-only" && <div><dt>{brandStructure(business) ? "Brands" : "Branches"}</dt><dd>{activeCount(business?.departments)} / {business?.limits?.department || "Unlimited"}</dd></div>}
               <div><dt>Business accounts</dt><dd>{accounts.length} / {business?.limits?.account || "Unlimited"}</dd></div>
             </dl>
-            <p>Only a super administrator can change workspace limits.</p>
+            <p>Only a super administrator can change the structure, limits and features of this workspace.</p>
           </article>
 
           {admin && <article className="p-card p-settings p-business-settings-wide">
@@ -3608,14 +3832,18 @@ export default function Portal({
   const add =
     tab === "Businesses"
       ? createBusiness
-      : tab === "Branches" && admin
-        ? onlyStructure(business) ? null : createBranch
+      : tab === "Branches"
+        ? canEditStructure() && !onlyStructure(business) ? createBranch : null
         : tab === "Business accounts"
           ? createAccount
           : tab === "Branch staff" && admin
             ? createBranchStaff
           : tab === "Super admins" && global ? createSuperAdmin
           : null;
+  // The structure page is named after the business's own levels.
+  const pageName = (name) => name !== "Branches" ? ui(name)
+    : ui(!global && onlyStructure(business) ? "Branches" : "Departments & Branches");
+  const exportAllowed = allowed("couponExport");
   return (
     <WorkspaceLocale.Provider value={ui}>
     <div className={`p-shell ${menu ? "menu-open" : ""}`} data-theme={theme} lang={language}>
@@ -3665,9 +3893,11 @@ export default function Portal({
               className={tab === name ? "active" : ""}
               aria-current={tab === name ? "page" : undefined}
               onClick={() => navigate(name)}
+              title={platformAdmin && !global && offForBusiness[name] ? "Turned off for this business's own accounts" : undefined}
             >
               <Icon name={icon} />
-              <span>{ui(name === "Branches" ? onlyStructure(business) ? "Branches" : "Departments & Branches" : name)}</span>
+              <span>{pageName(name)}</span>
+              {platformAdmin && !global && offForBusiness[name] && <small className="p-nav-off" aria-hidden="true">Off</small>}
             </button>
           ))}
         </nav>
@@ -3704,7 +3934,7 @@ export default function Portal({
             <span className="p-breadcrumb">
               {global ? "Platform" : business?.name || ui("Business")}
               <i>/</i>
-              <b>{ui(tab === "Branches" ? "Departments & Branches" : tab)}</b>
+              <b>{pageName(tab)}</b>
             </span>
           </div>
           <div>
@@ -3748,7 +3978,7 @@ export default function Portal({
                 <span className="p-eyebrow">
                   {global ? "PLATFORM CONTROL" : business?.name}
                 </span>
-                <h1>{ui(tab === "Branches" ? onlyStructure(business) ? "Branches" : "Departments & Branches" : tab)}</h1>
+                <h1>{pageName(tab)}</h1>
               </div>
               <div className="p-heading-actions">
               {!global && canCreate && tab === "Campaigns" && (
@@ -3761,14 +3991,13 @@ export default function Portal({
                   Delete all businesses
                 </button>
               )}
-              {admin && tab === "Branches" && (
+              {canEditStructure() && tab === "Branches" && (
                 <button className="p-button" onClick={createDepartmentHierarchy}
                   disabled={hierarchyCreationDisabled}
                   title={hierarchyCreationDisabled ? ui("Department or branch limit reached") : undefined}>
                   <Icon name="plus" />
                   {global ? "Add structure" : onlyStructure(business)
-                    ? workspaceMode(business) === "brand-only" ? "Add brand" : "Add branch"
-                    : ui("Add departments & branches")}
+                    ? ui("Add branch") : ui("Add departments & branches")}
                 </button>
               )}
               {add && (
@@ -3838,7 +4067,8 @@ export default function Portal({
                   </select>
                 )}
                 {(tab === "Branches" || (tab === "Branch staff" && admin)) && <>
-                  <select className="p-structure-filter" aria-label={ui("Filter by department")} value={locationFilter}
+                  {/* One-level workspaces have no parent level to filter by. */}
+                  {(global || !onlyStructure(business)) && <select className="p-structure-filter" aria-label={ui("Filter by department")} value={locationFilter}
                     onChange={(event) => {
                       setLocationFilter(event.target.value);
                       setDepartmentFilter("");
@@ -3848,7 +4078,7 @@ export default function Portal({
                     {locationOptions.map((option) => (
                       <option key={option.value} value={option.value}>{option.label}</option>
                     ))}
-                  </select>
+                  </select>}
                   <select className="p-structure-filter" aria-label={ui("Filter by branch")} value={departmentFilter}
                     onChange={(event) => setDepartmentFilter(event.target.value)}>
                     <option value="">{ui("All branches")}</option>
@@ -3857,12 +4087,12 @@ export default function Portal({
                     ))}
                   </select>
                 </>}
-                {tab === "Campaigns" && (
+                {tab === "Campaigns" && exportAllowed && (
                   <button className="p-button" disabled={busy || loading || !campaignRows.length} onClick={exportCampaigns}>
                     <Icon name="download" />{busy ? ui("Working…") : ui("Export campaigns")}
                   </button>
                 )}
-                {tab === "Branches" && (
+                {tab === "Branches" && exportAllowed && (
                   <button className="p-button" disabled={busy || loading || !visibleBranches.length} onClick={exportBranches}>
                     <Icon name="download" />{busy ? ui("Working…") : ui("Export branches")}
                   </button>
@@ -3889,15 +4119,15 @@ export default function Portal({
                         </option>
                       ))}
                     </select>
-                    <button
+                    {exportAllowed && <button
                       className="p-button"
                       disabled={busy || !visibleCards.length}
                       onClick={exportCards}
                     >
                       <Icon name="download" />
                       {busy ? ui("Working…") : t("exportExcel")}
-                    </button>
-                    {admin && <button type="button" className="p-button danger p-coupon-delete-all"
+                    </button>}
+                    {admin && allowed("couponDeletion") && <button type="button" className="p-button danger p-coupon-delete-all"
                       disabled={busy || loading || !couponDeletionBusiness || !couponDeletionCount}
                       onClick={() => requestDeleteAllCoupons(couponDeletionBusiness, couponDeletionRows)}>
                       {ui("Delete matching coupons ({count})", { count: couponDeletionCount })}

@@ -4,6 +4,10 @@ import path from "node:path";
 import mongoose from "mongoose";
 import { couponStatus } from "./bulk.js";
 import { COUPON_STATUSES } from "../../shared/coupon-status.js";
+import {
+  DEFAULT_STRUCTURE_MODE, STRUCTURE_MODES, isFlatStructure, parseFeatureChanges,
+  resolveFeatures, resolveStructureMode, structureOption,
+} from "../../shared/workspace-config.js";
 
 const text = (value, max = 120) =>
   String(value ?? "")
@@ -428,6 +432,26 @@ export function installControls(app, context) {
     if (!["super-admin", "business", "admin"].includes(req.user.role))
       throw fail("Administrator permission is required.", 403);
   };
+  // Workspace permissions bind the business's own accounts only.
+  const permit = (req, business, feature, message) => {
+    if (req.user.role !== "super-admin" && !resolveFeatures(business)[feature])
+      throw fail(message, 403);
+  };
+  // Units in one-level Branch only or Department only workspaces show no
+  // parent, so their names must be unique on their own.
+  const checkFlatName = (business, branches, candidate) => {
+    if (!isFlatStructure(resolveStructureMode(business))) return;
+    const name = candidate.name.trim().toLowerCase();
+    if (branches.some((item) => item.status !== "deleted" && item.branchId !== candidate.branchId
+      && text(item.name, 60).toLowerCase() === name))
+      throw fail(`A ${structureOption(resolveStructureMode(business)).unit.toLowerCase()} named ${candidate.name} already exists.`, 409);
+  };
+  // Present a business with its effective structure and feature switches.
+  const publicBusiness = (business) => {
+    const features = resolveFeatures(business);
+    const { structureConfirmed: _confirmed, ...result } = safe(business);
+    return { ...result, structureMode: resolveStructureMode(business), features, cardImagesEnabled: features.cardImages };
+  };
   const superOnly = (req, res, next) =>
     req.user.role === "super-admin"
       ? next()
@@ -584,6 +608,44 @@ export function installControls(app, context) {
         `${resource} limit reached (${maximum}). Contact your administrator.`,
         403,
       );
+  }
+  // Brand only pairs every brand with one internal redemption unit of the same
+  // name. Switching keeps each unit with its coupons and staff: a unit without
+  // a brand becomes a brand of its own, and a brand without a unit gets one.
+  // A brand with several units cannot be converted without losing data.
+  function brandOnlyConversion(business, limits) {
+    const departments = business.departments || [], branches = business.branches || [];
+    const brands = departments.filter((item) => item.status !== "deleted");
+    const units = branches.filter((item) => item.status !== "deleted");
+    const brandOf = (unit) => brands.find((item) => item.departmentId === unit.departmentId);
+    const crowded = brands.filter((brand) => units.filter((unit) => brandOf(unit) === brand).length > 1);
+    if (crowded.length)
+      throw fail(`Brand only allows one redemption unit per brand. ${crowded.map((item) => item.name).join(", ")} ${crowded.length === 1 ? "has" : "have"} more than one. Move or delete the extra units before switching.`, 409);
+    const orphans = units.filter((unit) => !brandOf(unit));
+    const created = orphans.map((unit) => ({ departmentId: crypto.randomUUID(), name: text(unit.name, 60), status: "active" }));
+    const allBrands = [...brands, ...created];
+    const names = allBrands.map((item) => text(item.name, 60).toLowerCase());
+    const repeated = allBrands.find((_, index) => names.indexOf(names[index]) !== index);
+    if (repeated)
+      throw fail(`Brand only needs a unique name for every brand. ${repeated.name} is used more than once. Rename it before switching.`, 409);
+    if (limits.department > 0 && allBrands.length > limits.department)
+      throw fail(`Brand only needs ${allBrands.length} brands, but the brand limit is ${limits.department}. Raise the limit before switching.`, 409);
+    const createdFor = new Map(orphans.map((unit, index) => [unit.branchId, created[index]]));
+    const empty = brands.filter((brand) => !units.some((unit) => brandOf(unit) === brand));
+    if (limits.branch > 0 && units.length + empty.length > limits.branch)
+      throw fail(`Brand only needs ${units.length + empty.length} redemption units, but the limit is ${limits.branch}. Raise the limit before switching.`, 409);
+    return {
+      departments: [...departments, ...created],
+      branches: [
+        ...branches.map((unit) => {
+          if (unit.status === "deleted") return unit;
+          const brand = createdFor.get(unit.branchId) || brandOf(unit);
+          return { ...unit, departmentId: brand.departmentId, name: brand.name };
+        }),
+        ...empty.map((brand) => ({ branchId: crypto.randomUUID(), departmentId: brand.departmentId,
+          name: brand.name, address: "", status: "active" })),
+      ],
+    };
   }
 
   app.get(
@@ -790,7 +852,7 @@ export function installControls(app, context) {
       res.json({
         businesses: await Promise.all(
           items.map(async (item) => {
-            const result = safe(item);
+            const result = publicBusiness(item);
             if (req.user.role !== "super-admin") {
               result.departments = (result.departments || []).filter((value) => value.status !== "deleted");
               result.branches = (result.branches || []).filter((value) => value.status !== "deleted");
@@ -815,16 +877,19 @@ export function installControls(app, context) {
     superOnly,
     route(async (req, res) => {
       const id = scope(req), business = await getBusiness(id);
+      // Name both levels after the business's own structure.
+      const level = structureOption(resolveStructureMode(business));
+      const allParents = `All ${(level.parentPlural || "Brands").toLowerCase()}`, allUnits = `All ${level.unitPlural.toLowerCase()}`;
       const accounts = [{
         name: business.name,
         role: "Business owner",
-        branch: "All brands",
-        department: "All departments",
+        branch: allParents,
+        department: allUnits,
         loginId: business.loginId || business.loginEmail || "Not configured",
         password: "Not retrievable",
         status: business.status || "active",
       }];
-      const roles = { admin: "Administrator", editor: "Editor", viewer: "Viewer", "branch-staff": "Department staff" };
+      const roles = { admin: "Administrator", editor: "Editor", viewer: "Viewer", "branch-staff": `${level.unit} staff` };
       for (const user of (await users()).filter(item => item.businessId === id && item.status !== "deleted")) {
         const unit = business.branches?.find(item => item.branchId === user.branchId);
         const location = business.departments?.find(item => item.departmentId === unit?.departmentId);
@@ -832,8 +897,8 @@ export function installControls(app, context) {
         accounts.push({
           name: user.name || "",
           role: roles[user.role] || user.role,
-          branch: user.branchId ? location?.name || "Unassigned" : "All brands",
-          department: user.branchId ? unit?.name || "Unavailable department" : "All departments",
+          branch: user.branchId ? location?.name || "Unassigned" : allParents,
+          department: user.branchId ? unit?.name || `Unavailable ${level.unit.toLowerCase()}` : allUnits,
           loginId: user.loginId || user.email || "Not configured",
           password: "Not retrievable",
           status: user.status || "active",
@@ -856,12 +921,16 @@ export function installControls(app, context) {
         loginBased = req.body.generateCredentials === true || req.body.loginId !== undefined || !req.body.loginEmail;
       if (!name) throw fail("Business name is required.");
       const limits = validateLimits(req.body.limits), website = safeUrl(req.body.website);
-      const structureMode = req.body.structureMode ?? "branch-department";
-      if (!["branch", "brand", "branch-only", "branch-department", "brand-department", "brand-only"].includes(structureMode))
+      const structureMode = req.body.structureMode ?? DEFAULT_STRUCTURE_MODE;
+      if (!STRUCTURE_MODES.includes(structureMode))
         throw fail("Choose a valid workspace structure.");
       if (req.body.cardImagesEnabled !== undefined && typeof req.body.cardImagesEnabled !== "boolean")
         throw fail("Choose whether card images are enabled.");
-      const cardImagesEnabled = req.body.cardImagesEnabled !== false;
+      const featureChanges = req.body.features === undefined ? { features: {} } : parseFeatureChanges(req.body.features);
+      if (featureChanges.error) throw fail(featureChanges.error);
+      const features = featureChanges.features;
+      const cardImagesEnabled = typeof features.cardImages === "boolean"
+        ? features.cardImages : req.body.cardImagesEnabled !== false;
       const password = loginBased ? accountPassword(req.body.password) : String(req.body.password || ""),
         requestedLoginId = String(req.body.loginId || "").trim(),
         credentials = loginBased ? {
@@ -895,7 +964,9 @@ export function installControls(app, context) {
         branches: [],
         limits,
         structureMode,
+        structureConfirmed: true,
         cardImagesEnabled,
+        features,
         brand: {},
         createdAt: new Date().toISOString(),
       };
@@ -905,8 +976,8 @@ export function installControls(app, context) {
         items.push(business);
         await writeBusinesses(items);
       }
-      await audit(req, "Business created", business.businessId, name);
-      res.set("Cache-Control", "no-store").status(201).json({ business: safe(business), ...(credentials ? { credentials } : {}) });
+      await audit(req, "Business created", business.businessId, `${name} · ${structureOption(structureMode).label}`);
+      res.set("Cache-Control", "no-store").status(201).json({ business: publicBusiness(business), ...(credentials ? { credentials } : {}) });
     }),
   );
   app.patch(
@@ -926,9 +997,11 @@ export function installControls(app, context) {
           "Only the super administrator can change business limits.",
           403,
         );
-      if ((req.body.structureMode !== undefined || req.body.cardImagesEnabled !== undefined)
-        && req.user.role !== "super-admin")
+      if ((req.body.structureMode !== undefined || req.body.cardImagesEnabled !== undefined
+        || req.body.features !== undefined) && req.user.role !== "super-admin")
         throw fail("Only the super administrator can change workspace configuration.", 403);
+      if (req.body.name !== undefined || req.body.website !== undefined || req.body.brand !== undefined)
+        permit(req, business, "profileEditing", "Your administrator manages this business profile.");
       if (req.body.planId !== undefined && req.body.planId !== business.planId)
         throw fail(
           "Set limits directly on the business instead of assigning a plan.",
@@ -988,27 +1061,26 @@ export function installControls(app, context) {
         if (req.body.limits !== undefined)
           patch.limits = validateLimits(req.body.limits);
         if (req.body.structureMode !== undefined) {
-          if (!["branch", "brand", "branch-only", "branch-department", "brand-department", "brand-only"].includes(req.body.structureMode))
+          if (!STRUCTURE_MODES.includes(req.body.structureMode))
             throw fail("Choose a valid workspace structure.");
-          if (req.body.structureMode === "brand-only") {
-            const activeDepartments = (business.departments || []).filter(item => item.status !== "deleted");
-            const activeBranches = (business.branches || []).filter(item => item.status !== "deleted");
-            const names = activeDepartments.map(item => item.name.trim().toLowerCase());
-            if (activeBranches.some(item => !activeDepartments.some(parent => parent.departmentId === item.departmentId))
-              || activeDepartments.some(parent => activeBranches.filter(item => item.departmentId === parent.departmentId).length !== 1)
-              || new Set(names).size !== names.length)
-              throw fail("Brand-only needs exactly one active redemption unit per brand and no unassigned units. Reorganize this business before switching.", 409);
-            patch.branches = (business.branches || []).map(item => {
-              const parent = activeDepartments.find(value => value.departmentId === item.departmentId);
-              return parent && item.status !== "deleted" ? { ...item, name: parent.name } : item;
-            });
-          }
+          if (req.body.structureMode === "brand-only" && resolveStructureMode(business) !== "brand-only")
+            Object.assign(patch, brandOnlyConversion(business, patch.limits || await businessLimits(business)));
           patch.structureMode = req.body.structureMode;
+          patch.structureConfirmed = true;
         }
         if (req.body.cardImagesEnabled !== undefined) {
           if (typeof req.body.cardImagesEnabled !== "boolean")
             throw fail("Choose whether card images are enabled.");
           patch.cardImagesEnabled = req.body.cardImagesEnabled;
+          // Keep the older switch working once feature switches have been saved.
+          if (typeof business.features?.cardImages === "boolean")
+            patch.features = { ...business.features, cardImages: req.body.cardImagesEnabled };
+        }
+        if (req.body.features !== undefined) {
+          const changes = parseFeatureChanges(req.body.features);
+          if (changes.error) throw fail(changes.error);
+          patch.features = { ...resolveFeatures(business), ...changes.features };
+          patch.cardImagesEnabled = patch.features.cardImages;
         }
         if (req.body.password !== undefined) {
           if (typeof req.body.password !== "string" || req.body.password.length < 10 || req.body.password.length > 200)
@@ -1031,21 +1103,25 @@ export function installControls(app, context) {
           if (/^#[0-9a-f]{6}$/i.test(req.body.brand[key]))
             patch.brand[key] = req.body.brand[key];
       }
-      await updateBusiness(business.businessId, patch);
+      const updated = await updateBusiness(business.businessId, patch);
+      const structureChanged = patch.structureMode !== undefined
+        && patch.structureMode !== resolveStructureMode(business);
       await audit(
         req,
         patch.passwordHash ? "Business password reset" : "Business settings updated",
         id,
-        Object.keys(patch)
-          .filter((key) => !["passwordHash", "passwordVersion"].includes(key))
-          .join(", "),
+        [
+          ...Object.keys(patch).filter((key) => !["passwordHash", "passwordVersion", "structureConfirmed"].includes(key)),
+          ...(structureChanged ? [`structure: ${structureOption(patch.structureMode).label}`] : []),
+        ].join(", "),
       );
-      res.json({ ok: true });
+      res.json({ ok: true, structureChanged, ...(updated ? { business: publicBusiness(updated) } : {}) });
     }),
   );
   app.patch("/api/portal/businesses/:businessId/brand-settings", auth, route(async (req, res) => {
     owner(req);
     const id = scope(req), business = await getBusiness(id);
+    permit(req, business, "cardImageSettings", "Your administrator manages this business's card images.");
     // The middle card image is saved on its own, beside the fixed brand.
     if (req.body.center !== undefined) {
       const center = await saveBrand(req.body.center, business.brandSettings?.center);
@@ -1069,15 +1145,20 @@ export function installControls(app, context) {
     const id = scope(req), business = await getBusiness(id);
     const current = business.departments?.find(item => item.departmentId === req.params.departmentId && item.status !== "deleted");
     if (!current) throw fail("Brand not found.", 404);
+    if (req.body?.name !== undefined && text(req.body.name, 60) !== current.name)
+      permit(req, business, "structureManagement", "Your administrator manages this business's structure.");
+    if (req.body?.image !== undefined && req.body.image !== (current.image || ""))
+      permit(req, business, "cardImageSettings", "Your administrator manages this business's card images.");
     const brand = await saveBrand(req.body, current);
     if (!brand.name) throw fail("Brand name is required.");
-    if (business.structureMode === "brand-only" && business.departments.some(item => item.departmentId !== current.departmentId
+    const brandOnly = resolveStructureMode(business) === "brand-only";
+    if (brandOnly && business.departments.some(item => item.departmentId !== current.departmentId
       && item.status !== "deleted" && item.name.toLowerCase() === brand.name.toLowerCase()))
       throw fail("This brand name already exists in the business.", 409);
     await updateBusiness(id, {
       departments: business.departments.map(item => item.departmentId === current.departmentId ? { ...item, ...brand } : item),
       ...(brand.image ? { cardImagesEnabled: true } : {}),
-      ...(business.structureMode === "brand-only" && brand.name !== current.name ? {
+      ...(brandOnly && brand.name !== current.name ? {
         branches: (business.branches || []).map(item => item.departmentId === current.departmentId && item.status !== "deleted"
           ? { ...item, name: brand.name } : item),
       } : {}),
@@ -1118,6 +1199,7 @@ export function installControls(app, context) {
       owner(req);
       const id = scope(req);
       const business = await getBusiness(id);
+      permit(req, business, "couponDeletion", "Your administrator manages coupon deletion for this business.");
       const slug = text(req.params.slug, 80);
       const cards = await cardRows(req);
       const card = cards.find((item) => item.businessId === id && item.slug === slug);
@@ -1192,6 +1274,7 @@ export function installControls(app, context) {
       owner(req);
       const id = scope(req);
       const business = await getBusiness(id);
+      permit(req, business, "couponDeletion", "Your administrator manages coupon deletion for this business.");
       if (req.body?.confirmName !== business.name)
         throw fail("Type the exact business name to confirm coupon deletion.");
       const slugs = req.body.couponSlugs, expectedCount = req.body.confirmCount;
@@ -1291,8 +1374,12 @@ export function installControls(app, context) {
         activeDepartments = currentDepartments.filter((item) => item.status !== "deleted"),
         activeBranches = currentBranches.filter((item) => item.status !== "deleted"),
         input = req.body?.departments;
-      const structureMode = business.structureMode || "brand-department";
-      if (structureMode === "branch-only") throw fail("This workspace uses branches only. Add a branch instead.");
+      permit(req, business, "structureManagement", "Your administrator manages this business's structure.");
+      const structureMode = resolveStructureMode(business);
+      if (isFlatStructure(structureMode)) {
+        const unit = structureOption(structureMode);
+        throw fail(`This workspace uses ${unit.unitPlural.toLowerCase()} only. Add a ${unit.unit.toLowerCase()} instead.`);
+      }
       if (!Array.isArray(input) || input.length < 1 || input.length > 20)
         throw fail("Add between 1 and 20 departments.");
       if (structureMode === "brand-only") {
@@ -1346,14 +1433,16 @@ export function installControls(app, context) {
       const id = scope(req);
       owner(req);
       const business = await getBusiness(id),
-        branches = business.branches || [];
-      if (business.structureMode === "brand-only") throw fail("This workspace uses brands only. Add a brand instead.");
+        branches = business.branches || [],
+        structureMode = resolveStructureMode(business);
+      permit(req, business, "structureManagement", "Your administrator manages this business's structure.");
+      if (structureMode === "brand-only") throw fail("This workspace uses brands only. Add a brand instead.");
       await limit(business, "branch", branches.filter((item) => item.status !== "deleted").length);
       const name = text(req.body.name, 60);
       if (!name) throw fail("Branch name is required.");
       const departmentId = text(req.body.departmentId, 60);
-      if (business.structureMode === "branch-only" && departmentId)
-        throw fail("Branches in this workspace cannot be assigned to a department.");
+      if (isFlatStructure(structureMode) && departmentId)
+        throw fail(`${structureOption(structureMode).unitPlural} in this workspace cannot be assigned to another level.`);
       if (departmentId && !(business.departments || []).some((item) =>
         item.departmentId === departmentId && (item.status || "active") === "active"))
         throw fail("Choose an active department for this business.");
@@ -1365,6 +1454,7 @@ export function installControls(app, context) {
         status: "active",
       };
       checkDepartmentName(branches, branch);
+      checkFlatName(business, branches, branch);
       await updateBusiness(id, { branches: [...branches, branch] });
       await audit(req, "Branch created", id, name);
       res.status(201).json({ branch });
@@ -1390,7 +1480,9 @@ export function installControls(app, context) {
       );
       if (!branch) throw fail("Branch not found.", 404);
       if (branch.status === "deleted") throw fail("Deleted branches cannot be edited.", 410);
-      if (business.structureMode === "brand-only" && (req.body.name !== undefined || req.body.departmentId !== undefined))
+      permit(req, business, "structureManagement", "Your administrator manages this business's structure.");
+      const structureMode = resolveStructureMode(business);
+      if (structureMode === "brand-only" && (req.body.name !== undefined || req.body.departmentId !== undefined))
         throw fail("Edit the brand instead of its internal redemption unit.");
       if (req.body.name !== undefined) {
         branch.name = text(req.body.name, 60);
@@ -1398,10 +1490,13 @@ export function installControls(app, context) {
       }
       if (req.body.address !== undefined)
         branch.address = text(req.body.address, 140);
-      if (req.body.departmentId !== undefined) {
+      // A one-level workspace keeps any earlier parent link unchanged, so
+      // switching back to two levels restores the previous grouping.
+      if (req.body.departmentId !== undefined && !(isFlatStructure(structureMode)
+        && text(req.body.departmentId, 60) === branch.departmentId)) {
         const departmentId = text(req.body.departmentId, 60);
-        if (business.structureMode === "branch-only" && departmentId)
-          throw fail("Branches in this workspace cannot be assigned to a department.");
+        if (isFlatStructure(structureMode) && departmentId)
+          throw fail(`${structureOption(structureMode).unitPlural} in this workspace cannot be assigned to another level.`);
         if (departmentId && !(business.departments || []).some((item) =>
           item.departmentId === departmentId && (item.status || "active") === "active"))
           throw fail("Choose an active department for this business.");
@@ -1413,6 +1508,7 @@ export function installControls(app, context) {
         branch.status = req.body.status;
       }
       checkDepartmentName(branches, branch);
+      if (req.body.name !== undefined) checkFlatName(business, branches, branch);
       await updateBusiness(id, { branches });
       await audit(req, "Branch updated", id, branch.name);
       res.json({ branch });
@@ -1427,7 +1523,8 @@ export function installControls(app, context) {
       const business = await getBusiness(id), branches = business.branches || [];
       const branch = branches.find((item) => item.branchId === req.params.branchId);
       if (!branch) throw fail("Branch not found.", 404);
-      if (business.structureMode === "brand-only") throw fail("Delete the brand instead of its internal redemption unit.");
+      permit(req, business, "structureManagement", "Your administrator manages this business's structure.");
+      if (resolveStructureMode(business) === "brand-only") throw fail("Delete the brand instead of its internal redemption unit.");
       if (branch.status === "deleted") throw fail("Branch is already deleted.", 410);
       const deletedAt = new Date().toISOString();
       const archived = { ...branch, status: "deleted", deletedAt };
@@ -1454,6 +1551,7 @@ export function installControls(app, context) {
       const { deletedAt: _deletedAt, ...savedBranch } = branch;
       const restored = { ...savedBranch, status: "active" };
       checkDepartmentName(branches, restored);
+      checkFlatName(business, branches, restored);
       await updateBusiness(id, { branches: branches.map((item) =>
         item.branchId === branch.branchId ? restored : item) });
       await audit(req, "Branch restored", id, branch.name);
@@ -1470,6 +1568,7 @@ export function installControls(app, context) {
         departments = business.departments || [], branches = business.branches || [];
       const department = departments.find((item) => item.departmentId === req.params.departmentId);
       if (!department) throw fail("Department not found.", 404);
+      permit(req, business, "structureManagement", "Your administrator manages this business's structure.");
       if (department.status === "deleted") throw fail("Department is already deleted.", 410);
       const deletedAt = new Date().toISOString();
       const archivedDepartment = { ...department, status: "deleted", deletedAt };
@@ -1560,6 +1659,8 @@ export function installControls(app, context) {
       const name = text(req.body.name, 60);
       if (!name) throw fail("Full name is required.");
       if (!["admin", "editor", "viewer", "branch-staff"].includes(req.body.role)) throw fail("Choose a valid role.");
+      if (req.body.role === "branch-staff")
+        permit(req, business, "staffManagement", "Your administrator manages staff logins for this business.");
       const branch = req.body.role === "branch-staff"
         ? business.branches?.find((item) => item.branchId === text(req.body.branchId, 60) && item.status === "active")
         : null;
@@ -1628,6 +1729,9 @@ export function installControls(app, context) {
         throw fail("Account not found.", 404);
       if (account.id === req.user.id)
         throw fail("Use your account settings to update your own account.");
+      if (account.role === "branch-staff" || req.body.role === "branch-staff")
+        permit(req, await getBusiness(account.businessId), "staffManagement",
+          "Your administrator manages staff logins for this business.");
       const patch = {};
       if (req.body.role !== undefined) {
         if (!["admin", "editor", "viewer", "branch-staff"].includes(req.body.role))
@@ -1679,6 +1783,8 @@ export function installControls(app, context) {
     route(async (req, res) => {
       owner(req);
       const id = scope(req);
+      if (req.user.role !== "super-admin")
+        permit(req, await getBusiness(id), "staffManagement", "Your administrator manages staff logins for this business.");
       let removed;
       await changeMeta("users", (records = []) => {
         const account = records.find((item) => item.id === req.params.userId);
@@ -1854,6 +1960,8 @@ export function installControls(app, context) {
       );
       if (!card) throw fail("Card not found.", 404);
       if (card.deletedAt) throw fail("Restore this coupon before changing it.", 409);
+      permit(req, await getBusiness(card.businessId), "couponDisable",
+        "Your administrator manages disabling coupons for this business.");
       const patch = { disabled: Boolean(req.body.disabled) };
       if (card.scratchedAt || card.staffRedeemedAt || card.redeemedAt)
         throw fail("Scratched or redeemed cards cannot be changed.");
@@ -1880,7 +1988,7 @@ export function installControls(app, context) {
       res.json({ ok: true });
     }),
   );
-  async function validateCreate(req, checkLimit = true) {
+  async function validateCreate(req, checkLimit = true, kind = "single") {
     if (["viewer", "branch-staff"].includes(req.user.role))
       throw fail("This account cannot create scratch cards.", 403);
     if (!(await settings()).cardCreation)
@@ -1889,6 +1997,10 @@ export function installControls(app, context) {
       business = await getBusiness(id);
     if (business.status !== "active")
       throw fail("This business is paused.", 403);
+    const features = resolveFeatures(business);
+    if (kind === "bulk" ? !features.bulkGeneration : !features.singleCards)
+      throw fail(kind === "bulk" ? "Bulk generation is turned off for this business."
+        : "Single scratch cards are turned off for this business.", 403);
     if (checkLimit) await limit(business, "card", (await cardRows(req)).length);
     if (
       req.body.branchId &&

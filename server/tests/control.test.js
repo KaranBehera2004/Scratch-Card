@@ -130,18 +130,28 @@ test("SaaS permissions, persistence, and one-time rewards", async (t) => {
       });
       assert.equal(result.status, 201, result.message);
       otherId = result.business.businessId;
-      assert.equal(result.business.structureMode, "branch-department");
+      assert.equal(result.business.structureMode, "brand-department", "new businesses default to Brand & Department");
       assert.equal(result.business.cardImagesEnabled, true);
-      assert.equal((await request(`/api/portal/businesses/${otherId}`, owner, "PATCH", { structureMode: "brand-department" })).status, 403);
+      assert.ok(Object.values(result.business.features).every(Boolean), "every feature starts switched on");
+      assert.equal((await request(`/api/portal/businesses/${otherId}`, owner, "PATCH", { structureMode: "branch-department" })).status, 403);
+      assert.equal((await request(`/api/portal/businesses/${otherId}`, owner, "PATCH", { features: { bulkGeneration: false } })).status, 403);
       assert.equal((await request(`/api/portal/businesses/${otherId}`, admin, "PATCH", { structureMode: "wrong" })).status, 400);
       assert.equal((await request(`/api/portal/businesses/${otherId}`, admin, "PATCH", { cardImagesEnabled: "yes" })).status, 400);
+      assert.equal((await request(`/api/portal/businesses/${otherId}`, admin, "PATCH", { features: { unknownSwitch: true } })).status, 400);
+      assert.equal((await request(`/api/portal/businesses/${otherId}`, admin, "PATCH", { features: { bulkGeneration: "no" } })).status, 400);
       assert.equal((await request(`/api/portal/businesses/${otherId}`, admin, "PATCH", {
-        structureMode: "brand-department", cardImagesEnabled: true,
+        structureMode: "department-only", cardImagesEnabled: true,
       })).status, 200);
       const configuredBusinesses = (await request("/api/portal/businesses", admin)).businesses;
-      assert.equal(configuredBusinesses.find(item => item.businessId === otherId).structureMode, "brand-department");
+      assert.equal(configuredBusinesses.find(item => item.businessId === otherId).structureMode, "department-only");
       assert.equal(configuredBusinesses.find(item => item.businessId === otherId).cardImagesEnabled, true);
-      assert.notEqual(configuredBusinesses.find(item => item.businessId === "impact-vibes").structureMode, "brand-department");
+      assert.notEqual(configuredBusinesses.find(item => item.businessId === "impact-vibes").structureMode, "department-only",
+        "configuring one business never changes another");
+      assert.equal(configuredBusinesses.find(item => item.businessId === "impact-vibes").structureMode, "brand-department",
+        "workspaces created before structure selection keep their Brand & Department presentation");
+      assert.equal((await request(`/api/portal/businesses/${otherId}`, admin, "PATCH", {
+        structureMode: "brand-department",
+      })).status, 200);
       assert.equal(result.business.passwordHash, undefined);
       assert.deepEqual(result.business.limits, {
         card: 100,

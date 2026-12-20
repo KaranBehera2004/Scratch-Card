@@ -348,7 +348,8 @@ const copy = {
   "branch": ["शाखा", "శాఖ"],
   "account": ["खाता", "ఖాతా"],
   "Failed to fetch": ["सर्वर से संपर्क नहीं हो सका।", "సర్వర్‌ను సంప్రదించలేకపోయాం."],
-  "The Scratch-card API did not respond. Restart npm run dev and open the URL printed in the terminal.": ["स्क्रैच-कार्ड सर्वर ने जवाब नहीं दिया। npm run dev दोबारा चलाएँ और टर्मिनल में दिया लिंक खोलें।", "స్క్రాచ్ కార్డ్ సర్వర్ స్పందించలేదు. npm run dev మళ్లీ నడిపి టెర్మినల్‌లోని లింక్ తెరవండి."],
+  "We couldn't connect to the server. Please check your internet connection and try again in a moment. (Error SC-NET-01)": ["हम सर्वर से कनेक्ट नहीं कर सके। कृपया अपना इंटरनेट कनेक्शन जाँचें और थोड़ी देर में फिर कोशिश करें। (Error SC-NET-01)", "సర్వర్‌కు కనెక్ట్ చేయలేకపోయాం. దయచేసి మీ ఇంటర్నెట్ కనెక్షన్ తనిఖీ చేసి కాసేపట్లో మళ్లీ ప్రయత్నించండి. (Error SC-NET-01)"],
+  "The server sent an unexpected reply. Please try again in a moment. (Error SC-API-02)": ["सर्वर से अनपेक्षित जवाब मिला। कृपया थोड़ी देर में फिर कोशिश करें। (Error SC-API-02)", "సర్వర్ నుంచి ఊహించని స్పందన వచ్చింది. దయచేసి కాసేపట్లో మళ్లీ ప్రయత్నించండి. (Error SC-API-02)"],
 };
 
 export function workspaceTranslator(language = "en", structureMode = "brand") {
@@ -374,6 +375,17 @@ export function workspaceTranslator(language = "en", structureMode = "brand") {
       .replace(/\bBRANCHES\b/g, "BRANDS").replace(/\bBRANCH\b/g, "BRAND")
       .replace(/\bBranches\b/g, "Brands").replace(/\bBranch\b/g, "Brand")
       .replace(/\bbranches\b/g, "brands").replace(/\bbranch\b/g, "brand");
+    // A Department only workspace calls its single level of units departments.
+    if (structureMode === "department-only") return populated
+      .replace(/शाखाओं/g, "विभागों").replace(/शाखाएँ/g, "विभाग").replace(/शाखाएं/g, "विभाग")
+      .replace(/शाखा/g, "विभाग")
+      .replace(/శాఖలను/g, "విభాగాలను").replace(/శాఖల్లో/g, "విభాగాల్లో")
+      .replace(/శాఖలు/g, "విభాగాలు").replace(/శాఖల/g, "విభాగాల")
+      .replace(/శాఖను/g, "విభాగాన్ని").replace(/శాఖకు/g, "విభాగానికి")
+      .replace(/శాఖలో/g, "విభాగంలో").replace(/శాఖ/g, "విభాగం")
+      .replace(/\bBRANCHES\b/g, "DEPARTMENTS").replace(/\bBRANCH\b/g, "DEPARTMENT")
+      .replace(/\bBranches\b/g, "Departments").replace(/\bBranch\b/g, "Department")
+      .replace(/\bbranches\b/g, "departments").replace(/\bbranch\b/g, "department");
     if (!["brand", "brand-department", "branch-department"].includes(structureMode)) return populated;
     const brandParent = structureMode !== "branch-department";
     // New brand-setting copy uses the current terminology already.

@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { useWorkspaceText } from "../../i18n/workspace-i18n.js";
 import CardBrandHeader, { brandImageUrl } from "./CardBrandHeader.jsx";
 import BrandLogo from "./BrandLogo.jsx";
+import { DEFAULT_STRUCTURE_MODE, isFlatStructure } from "../../../../server/shared/workspace-config.js";
 
 async function verifySavedLogo(src) {
   const controller = new AbortController();
@@ -91,10 +92,12 @@ function BrandForm({ title, description, initial, required, save, ui, onRetryIma
 }
 export default function BrandSettings({ business, save, onManageBrands }) {
   const ui = useWorkspaceText();
-  const brandMode = business.structureMode === "brand" || business.structureMode === "brand-department"
-    || business.structureMode === "brand-only";
-  const branchOnly = business.structureMode === "branch-only";
-  const brandOnly = business.structureMode === "brand-only";
+  // The dashboard receives the business's effective structure from the server.
+  const mode = business.structureMode || DEFAULT_STRUCTURE_MODE;
+  const brandMode = mode.startsWith("brand");
+  // Branch only and Department only cards carry no per-unit logo.
+  const branchOnly = isFlatStructure(mode);
+  const brandOnly = mode === "brand-only";
   const brands = (business.departments || []).filter(item => item.status !== "deleted");
   const [selected, setSelected] = useState(brands[0]?.departmentId || "");
   const [imageRevision, setImageRevision] = useState(0);
@@ -113,7 +116,7 @@ export default function BrandSettings({ business, save, onManageBrands }) {
       {!branchOnly && <section><div className="brand-choice"><label>{brandMode ? ui("Select brand") : ui("Select department")}<select aria-label={brandMode ? ui("Select brand") : ui("Select department")} value={current?.departmentId || ""} onChange={event => setSelected(event.target.value)}>
         {!brands.length && <option value="">{brandMode ? ui("No brands yet") : ui("No departments yet")}</option>}
         {brands.map(item => <option key={item.departmentId} value={item.departmentId}>{item.name}</option>)}
-      </select></label><button className="p-button" onClick={onManageBrands} type="button">{brandOnly ? ui("Add brand") : brandMode ? ui("Add brands & departments") : ui("Add departments & branches")}</button></div>
+      </select></label>{onManageBrands && <button className="p-button" onClick={onManageBrands} type="button">{brandOnly ? ui("Add brand") : brandMode ? ui("Add brands & departments") : ui("Add departments & branches")}</button>}</div>
       {current ? <BrandForm key={current.departmentId} title={brandMode ? "Selectable brand" : "Department image"}
         nameLabel={brandMode ? "Brand name" : "Department name"} imageLabel={brandMode ? "Brand image" : "Department image"}
         required initial={current} ui={ui} onRetryImage={retryImages}

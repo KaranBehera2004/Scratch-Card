@@ -18,6 +18,9 @@ import { publicCardProblem } from "../../shared/public-card-errors.js";
 import { publicCardErrorPage } from "../services/public-card-page.js";
 import { brandImages } from "../services/brand-images.js";
 import { installBulkRoutes, bad, couponStatus, checkCapacity } from "../routes/bulk.js";
+import {
+  STRUCTURE_MODES, isFlatStructure, isSingleLevel, resolveFeatures, resolveStructureMode, structureOption,
+} from "../../shared/workspace-config.js";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 const rootDir = process.env.SCRATCH_DATA_ROOT || projectRoot;
@@ -135,8 +138,11 @@ const Business = mongoose.model(
       limits: mongoose.Schema.Types.Mixed,
       brand: mongoose.Schema.Types.Mixed,
       brandSettings: mongoose.Schema.Types.Mixed,
-      structureMode: { type: String, enum: ["branch", "brand", "branch-only", "branch-department", "brand-department", "brand-only"] },
+      // "branch" and "brand" are values saved before the five structures existed.
+      structureMode: { type: String, enum: ["branch", "brand", ...STRUCTURE_MODES] },
+      structureConfirmed: Boolean,
       cardImagesEnabled: Boolean,
+      features: mongoose.Schema.Types.Mixed,
       businessId: { type: String, unique: true },
       name: String,
       website: String,
@@ -520,7 +526,18 @@ async function claimCard(slug) {
         : "unavailable",
   };
 }
-function publicCard(card) {
+// The customer page follows the business's current switches, so a super
+// administrator's change also applies to cards that were already shared.
+const CUSTOMER_EXPERIENCE = ["giftIntro", "arrivalConfetti", "revealCelebration", "couponQr", "couponCopy", "customerSharing"];
+function publicCard(card, business) {
+  const features = resolveFeatures(business);
+  return {
+    ...publicCardFields(card),
+    structureMode: resolveStructureMode(business),
+    experience: Object.fromEntries(CUSTOMER_EXPERIENCE.map((key) => [key, features[key]])),
+  };
+}
+function publicCardFields(card) {
   // Explicitly allow presentation fields only. Customer contact details are private.
   const fields = ["slug", "senderName", "shareTitle", "headline", "offerTitle", "description",
     "claimUrl", "accentColor", "pageColor", "textColor", "ticketColor", "ticketTextColor", "businessId",
@@ -641,44 +658,52 @@ function cardLogoOffset(value, label) {
 const logoOffset = (x, y) => x || y ? { offsetX: x, offsetY: y } : {};
 
 function buildCard(body, business, bulk = false, allowExpired = false) {
-  if (["branch-only", "brand-only"].includes(business.structureMode) && body.displayBrandId)
-    throw bad("This workspace uses one structure level. Select a branch or brand only.");
+  const structureMode = resolveStructureMode(business), features = resolveFeatures(business);
+  if (isSingleLevel(structureMode) && body.displayBrandId)
+    throw bad(`This workspace uses one structure level. Select a ${structureOption(structureMode).unit.toLowerCase()} only.`);
   if (body.displayBrandId && (typeof body.displayBrandId !== "string" || (!allowExpired
       && !business.departments?.some(item => item.departmentId === body.displayBrandId && item.status === "active"))))
     throw bad("Choose an active brand from this business.");
   if (body.language !== undefined && !["en", "hi", "te"].includes(body.language))
     throw bad("Choose English, Hindi or Telugu for the card language.");
-  const expiresAt = body.expiresAt ? new Date(body.expiresAt) : null;
+  if (body.shareImage && !features.whatsappPreviewImage)
+    throw bad("WhatsApp preview images are turned off for this business.", 403);
+  // Options a super administrator turned off are ignored, whoever sends them.
+  const expiresAt = features.expiryDates && body.expiresAt ? new Date(body.expiresAt) : null;
   if (expiresAt && (!Number.isFinite(expiresAt.getTime()) || (!allowExpired && expiresAt <= new Date())))
     throw bad("Choose an expiry date in the future.");
+  const colors = features.cardThemes ? body : business.brand || {};
+  const design = features.scratchDesign ? body : {};
+  const layout = features.logoLayout ? body : {};
   const card = {
     ...(body.displayBrandId ? { displayBrandId: body.displayBrandId } : {}),
     senderName: clean(business.name, 50), businessId: business.businessId,
-    language: body.language || "en",
+    language: features.cardLanguages ? body.language || "en" : "en",
     shareTitle: clean(body.shareTitle, 100) || "Congratulation you got an offer",
     headline: clean(body.headline, 80),
     offerTitle: clean(body.offerTitle, 30), description: clean(body.description, 80),
     customerPhone: bulk && (body.customerPhone == null || (typeof body.customerPhone === "string" && !body.customerPhone.trim()))
       ? "" : whatsAppNumber(body.customerPhone),
-    claimUrl: safeUrl(body.claimUrl), campaignName: clean(body.campaignName, 80), expiresAt,
+    claimUrl: features.claimLinks ? safeUrl(body.claimUrl) : "",
+    campaignName: features.campaignNames ? clean(body.campaignName, 80) : "", expiresAt,
     disabled: false, openedAt: null, redeemedAt: null, scratchedAt: null,
     staffRedeemedAt: null, staffRedeemedBranchId: "",
     staffRedeemedDepartmentId: "", staffRedeemedBy: "", staffRedeemedByName: "", staffRedemptionMethod: "",
-    normalLogoScale: cardLogoScale(body.normalLogoScale, "Selected brand"),
-    fixedLogoScale: cardLogoScale(body.fixedLogoScale, "Fixed brand"),
-    centerLogoScale: cardLogoScale(body.centerLogoScale, "Middle"),
+    normalLogoScale: cardLogoScale(layout.normalLogoScale, "Selected brand"),
+    fixedLogoScale: cardLogoScale(layout.fixedLogoScale, "Fixed brand"),
+    centerLogoScale: cardLogoScale(layout.centerLogoScale, "Middle"),
     ...Object.fromEntries([["normalLogoX", "Selected brand"], ["normalLogoY", "Selected brand"],
       ["centerLogoX", "Middle"], ["centerLogoY", "Middle"], ["fixedLogoX", "Fixed brand"], ["fixedLogoY", "Fixed brand"]]
-      .map(([key, label]) => [key, cardLogoOffset(body[key], label)])),
+      .map(([key, label]) => [key, cardLogoOffset(layout[key], label)])),
     ...safeShareImage(body.shareImage),
     ...Object.fromEntries([["accentColor", "#ff9b72"], ["pageColor", "#4b0024"], ["textColor", "#fff8f5"], ["ticketColor", "#ffd5bd"], ["ticketTextColor", "#4b0024"]]
-      .map(([key, fallback]) => [key, /^#[0-9a-f]{6}$/i.test(body[key]) ? body[key] : fallback])),
+      .map(([key, fallback]) => [key, /^#[0-9a-f]{6}$/i.test(colors[key]) ? colors[key] : fallback])),
     ...Object.fromEntries([["scratchColor", "#b8c0ce"], ["scratchShineColor", "#f8fafc"], ["scratchTextColor", "#30394b"]]
-      .map(([key, fallback]) => [key, /^#[0-9a-f]{6}$/i.test(body[key]) ? body[key] : fallback])),
-    scratchTitle: clean(body.scratchTitle, 40), scratchSubtitle: clean(body.scratchSubtitle, 60),
-    scratchPattern: body.scratchPattern !== false,
+      .map(([key, fallback]) => [key, /^#[0-9a-f]{6}$/i.test(design[key]) ? design[key] : fallback])),
+    scratchTitle: clean(design.scratchTitle, 40), scratchSubtitle: clean(design.scratchSubtitle, 60),
+    scratchPattern: design.scratchPattern !== false,
     // Only a URL returned by the scratch-image upload, never arbitrary image hosts.
-    scratchImage: /^\/api\/brand-images\/[a-f0-9]{64}$/.test(body.scratchImage || "") ? body.scratchImage : "",
+    scratchImage: /^\/api\/brand-images\/[a-f0-9]{64}$/.test(design.scratchImage || "") ? design.scratchImage : "",
   };
   if (!card.senderName || !card.headline || !card.offerTitle || !card.description)
     throw bad("Please complete all required fields.");
@@ -708,7 +733,9 @@ async function saveGeneration({ base, branches, total, maximum, batchKey, finger
   const brandBusiness = await getBusiness(base.businessId);
   const fixedBrand = brandBusiness.brandSettings?.fixed || null;
   const centerBrand = brandBusiness.brandSettings?.center || null;
-  const showCardImages = brandBusiness.cardImagesEnabled !== false;
+  const showCardImages = resolveFeatures(brandBusiness).cardImages;
+  // One-level Branch only and Department only cards have no parent logo.
+  const parentLogos = !isFlatStructure(resolveStructureMode(brandBusiness));
   if (base.displayBrandId && !brandBusiness.departments?.some(item => item.departmentId === base.displayBrandId && item.status === "active"))
     throw bad("The selected brand is no longer active. No coupons were saved.");
   const makeCards = (existing = []) => {
@@ -725,7 +752,8 @@ async function saveGeneration({ base, branches, total, maximum, batchKey, finger
       do { slug = crypto.randomBytes(6).toString("base64url"); } while (slugs.has(slug));
       codes.add(couponCode); slugs.add(slug);
       const unit = brandBusiness.branches?.find(item => item.branchId === branch.branchId);
-      const brand = brandBusiness.departments?.find(item => item.departmentId === (base.displayBrandId || unit?.departmentId) && item.status === "active");
+      const brand = parentLogos ? brandBusiness.departments?.find(item =>
+        item.departmentId === (base.displayBrandId || unit?.departmentId) && item.status === "active") : null;
       cards.push({ ...cardBase,
         normalBrand: brand ? { name: brand.name, image: showCardImages ? brand.image || "" : "",
           ...(normalLogoScale !== 100 ? { logoScale: normalLogoScale } : {}), ...logoOffset(normalLogoX, normalLogoY) } : null,
@@ -812,6 +840,8 @@ app.post("/api/portal/redeem", authenticate, async (req, res, next) => {
       throw bad("Choose a valid redemption method.");
     const businessId = req.user.businessId, branchId = req.user.branchId;
     const business = await getBusiness(businessId);
+    if (redemptionMethod === "qr" && !resolveFeatures(business).qrRedemption)
+      throw bad("QR redemption is turned off for this business. Type the coupon code instead.", 403);
     const staffBranch = business.branches?.find((item) => item.branchId === branchId && item.status === "active");
     if (!staffBranch) throw bad("Your assigned branch is not active.", 403);
     // Storage calls Sales/Service units branches and their locations departments.
@@ -1009,9 +1039,12 @@ app.post("/api/cards", authenticate, async (req, res, next) => {
         .status(403)
         .json({ message: "You can only create cards for your own business." });
     const business = await validateCreate(req);
-    if (["branch-only", "brand-only"].includes(business.structureMode) && !req.body.branchId)
-      throw bad("Choose a branch or brand for this scratch card.");
-    const requestedCouponCode = clean(req.body.couponCode, 24).toUpperCase();
+    const structureMode = resolveStructureMode(business);
+    if (isSingleLevel(structureMode) && !req.body.branchId)
+      throw bad(`Choose a ${structureOption(structureMode).unit.toLowerCase()} for this scratch card.`);
+    // Without custom codes every coupon receives a generated code.
+    const requestedCouponCode = resolveFeatures(business).customCouponCodes
+      ? clean(req.body.couponCode, 24).toUpperCase() : "";
     const card = {
       ...buildCard(req.body, business),
       branchId: clean(req.body.branchId, 60),
@@ -1038,6 +1071,9 @@ app.post("/api/cards", authenticate, async (req, res, next) => {
 app.post("/api/scratch-images", authenticate, async (req, res, next) => {
   try {
     if (["viewer", "branch-staff"].includes(req.user.role)) throw bad("This account cannot create scratch cards.", 403);
+    const business = await getBusiness(scope(req));
+    if (!resolveFeatures(business).scratchDesign)
+      throw bad("Scratch layer design is turned off for this business.", 403);
     res.status(201).json({ image: await saveBrand.saveScratchImage(req.body.image) });
   } catch (error) {
     next(error);
@@ -1049,7 +1085,7 @@ app.get("/api/cards/:slug", async (req, res, next) => {
       throw Object.assign(new Error("Card not found."), { status: 404 });
     const card = await findCard(req.params.slug);
     if (!card) throw Object.assign(new Error("Card not found."), { status: 404 });
-    await getBusiness(card.businessId || "impact-vibes");
+    const business = await getBusiness(card.businessId || "impact-vibes");
     if (card.disabled)
       return res
         .status(410)
@@ -1057,9 +1093,9 @@ app.get("/api/cards/:slug", async (req, res, next) => {
     if (card.expiresAt && new Date(card.expiresAt) < new Date())
       return res
         .set("Cache-Control", "no-store")
-        .json({ ...publicCard(card), expired: true });
+        .json({ ...publicCard(card, business), expired: true });
     const openedCard = await markCardOpened(card);
-    res.set("Cache-Control", "no-store").json(publicCard(openedCard));
+    res.set("Cache-Control", "no-store").json(publicCard(openedCard, business));
   } catch (error) {
     next(error);
   }

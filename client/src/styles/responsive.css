@@ -107,7 +107,6 @@
   .p-toolbar :is(select, .p-button) { flex: 1; max-width: none; min-height: 44px; }
   .p-toolbar .p-icon-button { width: 44px; height: 44px; flex-shrink: 0; }
   .p-builder .fields { grid-template-columns: minmax(0, 1fr); }
-  .p-login-panel { min-height: 100dvh; }
   .p-dialog :is(input:not([type="checkbox"]):not([type="color"]), select, .p-button, .p-icon-button) { min-height: 44px; }
   .p-shell .p-switch { min-height: 44px; }
   .creator-page input:not([type="color"]), .modal input { font-size: 16px; }
@@ -151,8 +150,6 @@
   .p-dialog footer .p-button { flex: 1; min-width: 0; white-space: normal; }
   .p-setting-group { padding: 14px; }
   .p-security-grid dl { grid-template-columns: minmax(64px, .25fr) minmax(0, 1fr); }
-  .p-login-panel { padding: 36px 20px 70px; }
-  .p-login-panel .p-legal { position: static; margin-top: 28px; text-align: center; }
   .p-builder .builder { padding: 16px; }
   .p-builder .theme-controls { display: grid; grid-template-columns: minmax(0, 1fr); }
   .p-builder .phone { padding: 24px 16px; min-height: 0; }

@@ -4,6 +4,7 @@ import { BULK_EXCEL_HEADERS, bulkExcelRows, branchQuantityError, unusedBulkBranc
 import { useWorkspaceText } from "../../i18n/workspace-i18n.js";
 import BatchWhatsAppShare from "./BatchWhatsAppShare.jsx";
 import { scratchCardUrl } from "../../../../server/shared/urls.js";
+import { DEFAULT_STRUCTURE_MODE, isSingleLevel } from "../../../../server/shared/workspace-config.js";
 
 const storageKey = (id) => `scratch-bulk-pending:${id}`;
 const resultsKey = (id) => `scratch-bulk-results:${id}`;
@@ -151,7 +152,7 @@ export function useBulkGeneration({ form, setForm, business, token, user, onCrea
 }
 export function BranchQuantities({ bulk, business, onManageBranches }) {
   const ui = useWorkspaceText();
-  const onlyLevel = ["branch-only", "brand-only"].includes(business?.structureMode);
+  const onlyLevel = isSingleLevel(business?.structureMode || DEFAULT_STRUCTURE_MODE);
   const departmentNames = new Map((business?.departments || []).map((item) => [item.departmentId, item.name]));
   const branchLabel = (branch) => !onlyLevel && branch?.departmentId && departmentNames.has(branch.departmentId)
     ? `${departmentNames.get(branch.departmentId)} · ${branch.name}` : branch?.name;
